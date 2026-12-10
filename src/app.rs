@@ -2,8 +2,10 @@
 //! routes user interaction. It deliberately holds no clock formatting,
 //! rendering detail or Windows API code; those live in their own modules.
 
+use chronos::clock::{self, ClockEngine};
 use eframe::egui;
 
+use crate::renderer::clock_view;
 use crate::state::AppState;
 use crate::ui;
 
@@ -28,22 +30,20 @@ pub fn native_options() -> eframe::NativeOptions {
 
 pub struct ChronosApp {
     state: AppState,
+    clock: ClockEngine,
 }
 
 impl ChronosApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         Self {
             state: AppState::default(),
+            clock: ClockEngine::default(),
         }
     }
 
-    /// Main window content. Phase 2 replaces the title text with the clock
-    /// view from the renderer module.
     fn main_window(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.centered_and_justified(|ui| {
-                ui.heading(APP_NAME);
-            });
+            clock_view::show(ui, &self.state.clock_data);
 
             // The whole window is a right-click target for the context menu.
             let response = ui.interact(
@@ -66,14 +66,25 @@ impl ChronosApp {
 
 impl eframe::App for ChronosApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // No `request_repaint` here: egui is reactive, so it only redraws on
-        // input or window events and idles at ~0% CPU in between. Phase 2
-        // adds a single scheduled repaint at each clock tick.
+        // One system clock read per frame, shared by the update and the
+        // schedule below.
+        let now = clock::local_now();
+        self.clock.update(now, &mut self.state.clock_data);
+
         self.main_window(ui);
 
         if self.state.settings_open {
             ui::settings_window::show(ui.ctx(), &mut self.state.settings_open);
         }
+
+        // egui is reactive: between input events it only redraws when asked.
+        // Asking for exactly one repaint at the next second (or minute)
+        // boundary keeps idle CPU near zero with no timer thread. This runs
+        // only while the window is shown, so a minimised clock stops ticking
+        // and catches up as soon as it is restored.
+        let next_tick = self.clock.next_update_in(now);
+        log::trace!("frame at {now}, next tick in {next_tick:?}");
+        ui.ctx().request_repaint_after(next_tick);
     }
 }
 

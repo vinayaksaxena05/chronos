@@ -7,10 +7,11 @@ description = "A lightweight, customizable desktop clock for Windows."
 publish = false
 
 # Dependencies are added phase by phase, only when the code that needs them lands:
-#   Phase 2: chrono
 #   Phase 4: serde, toml, directories
 #   Phase 5: windows
 [dependencies]
+# Only the `clock` feature (system local time). Default `oldtime` and wasm bindings are off.
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 # `egui` is used through `eframe::egui` so the two can never drift to mismatched versions.
 # Default features are off to drop accesskit, wayland/x11 and the web screen reader;
 # `glow` (OpenGL) is chosen over `wgpu` for its smaller idle memory footprint.
