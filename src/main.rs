@@ -7,13 +7,18 @@ mod renderer;
 mod state;
 mod ui;
 
+use chronos::settings::Settings;
+
 fn main() -> eframe::Result {
     env_logger::init();
     log::info!("starting {} v{}", app::APP_NAME, env!("CARGO_PKG_VERSION"));
 
+    // Phase 4 loads these from the config file.
+    let settings = Settings::default();
+
     eframe::run_native(
         app::APP_NAME,
-        app::native_options(),
-        Box::new(|cc| Ok(Box::new(app::ChronosApp::new(cc)))),
+        app::native_options(&settings),
+        Box::new(|cc| Ok(Box::new(app::ChronosApp::new(cc, settings)))),
     )
 }
