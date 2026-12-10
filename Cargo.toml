@@ -1,0 +1,27 @@
+[package]
+name = "chronos"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "A lightweight, customizable desktop clock for Windows."
+publish = false
+
+# Dependencies are added phase by phase, only when the code that needs them lands:
+#   Phase 2: chrono
+#   Phase 4: serde, toml, directories
+#   Phase 5: windows
+[dependencies]
+# `egui` is used through `eframe::egui` so the two can never drift to mismatched versions.
+# Default features are off to drop accesskit, wayland/x11 and the web screen reader;
+# `glow` (OpenGL) is chosen over `wgpu` for its smaller idle memory footprint.
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+log = "0.4"
+# No colour/regex/timestamp features: RUST_LOG filtering still works, at a fraction of the size.
+env_logger = { version = "0.11", default-features = false }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
