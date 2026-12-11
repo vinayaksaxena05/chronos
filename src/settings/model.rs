@@ -1,12 +1,19 @@
 use std::fmt;
 use std::str::FromStr;
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 use crate::clock::{DateFormat, FormatOptions};
 
 /// All user preferences, grouped the same way as the settings window and the
-/// (Phase 4) config file. Window behaviour settings arrive in Phase 5.
+/// config file's `[clock]`, `[typography]`, `[appearance]` and `[layout]`
+/// tables. Window behaviour settings arrive in Phase 5.
 /// Each group's defaults are in `defaults.rs`.
-#[derive(Debug, Clone, PartialEq, Default)]
+///
+/// Every group is `#[serde(default)]`, so a config file that leaves a value
+/// out gets the default for that value instead of failing to load.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub clock: ClockSettings,
     pub typography: TypographySettings,
@@ -14,7 +21,8 @@ pub struct Settings {
     pub layout: LayoutSettings,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ClockSettings {
     pub use_24_hour: bool,
     pub show_seconds: bool,
@@ -36,14 +44,17 @@ impl ClockSettings {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TypographySettings {
     /// Installed font family name, e.g. `Arial`. Falls back to the built-in
     /// font when not installed.
     pub time_font: String,
     pub date_font: String,
     /// Font sizes in points, before `LayoutSettings::scale`.
+    #[serde(serialize_with = "tidy_f32")]
     pub time_size: f32,
+    #[serde(serialize_with = "tidy_f32")]
     pub date_size: f32,
     /// CSS-style weights: 100 (thin) to 900 (black), 400 is regular.
     pub time_weight: u16,
@@ -52,29 +63,38 @@ pub struct TypographySettings {
 
 /// Colours are stored without alpha; each element has its own opacity so a
 /// transparent background never makes the text transparent too.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppearanceSettings {
     pub time_color: Rgb,
     pub date_color: Rgb,
     pub background_color: Rgb,
     /// 0.0 (fully transparent) to 1.0 (opaque).
+    #[serde(serialize_with = "tidy_f32")]
     pub window_opacity: f32,
+    #[serde(serialize_with = "tidy_f32")]
     pub time_opacity: f32,
+    #[serde(serialize_with = "tidy_f32")]
     pub date_opacity: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LayoutSettings {
     pub horizontal_align: HorizontalAlign,
     pub vertical_align: VerticalAlign,
     /// Multiplies both font sizes.
+    #[serde(serialize_with = "tidy_f32")]
     pub scale: f32,
     /// Clock window inner size in logical points.
+    #[serde(serialize_with = "tidy_f32")]
     pub window_width: f32,
+    #[serde(serialize_with = "tidy_f32")]
     pub window_height: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum HorizontalAlign {
     Left,
     #[default]
@@ -86,7 +106,8 @@ impl HorizontalAlign {
     pub const ALL: [HorizontalAlign; 3] = [Self::Left, Self::Center, Self::Right];
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum VerticalAlign {
     Top,
     #[default]
@@ -96,6 +117,14 @@ pub enum VerticalAlign {
 
 impl VerticalAlign {
     pub const ALL: [VerticalAlign; 3] = [Self::Top, Self::Center, Self::Bottom];
+}
+
+/// TOML numbers are 64-bit, and widening an `f32` such as `0.9` gives
+/// `0.8999999761581421`. Writing the `f32`'s own shortest decimal form keeps
+/// the config file readable (`0.9`).
+fn tidy_f32<S: Serializer>(value: &f32, serializer: S) -> Result<S::Ok, S::Error> {
+    let shortest: f64 = value.to_string().parse().unwrap_or(f64::from(*value));
+    serializer.serialize_f64(shortest)
 }
 
 /// An sRGB colour, written as `#RRGGBB` in the config file.
@@ -149,6 +178,19 @@ impl FromStr for Rgb {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::from_hex(s)
+    }
+}
+
+impl Serialize for Rgb {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Rgb {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Rgb::from_hex(&text).map_err(serde::de::Error::custom)
     }
 }
 

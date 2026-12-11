@@ -5,6 +5,8 @@
 //! clock itself, which serves as the live preview. Behaviour settings arrive
 //! in Phase 5.
 
+use std::path::Path;
+
 use eframe::egui;
 
 use chronos::clock::DateFormat;
@@ -61,10 +63,21 @@ pub struct SettingsUiState {
 /// What happened in the settings window this frame.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SettingsEvent {
-    /// Some setting was edited; the controller should apply it.
+    /// Some setting was edited; the controller should apply and save it.
     pub changed: bool,
     /// The user closed the window.
     pub closed: bool,
+    /// The user asked to see the config file in the file manager.
+    pub open_config_folder: bool,
+}
+
+/// Read-only facts about settings persistence, shown on the About tab.
+pub struct ConfigInfo<'a> {
+    /// Where settings are saved, or `None` when they can't be saved.
+    pub path: Option<&'a Path>,
+    pub save_error: Option<&'a str>,
+    /// Problems found in the config file at startup.
+    pub notes: &'a [String],
 }
 
 /// Shows the settings window for this frame.
@@ -76,6 +89,7 @@ pub fn show(
     ui_state: &mut SettingsUiState,
     settings: &mut Settings,
     fonts: &mut FontManager,
+    config: &ConfigInfo<'_>,
 ) -> SettingsEvent {
     let viewport_id = egui::ViewportId::from_hash_of("chronos_settings");
     let position = *ui_state
@@ -91,6 +105,7 @@ pub fn show(
     // window is open is the simplest reliable way to detect any edit.
     let before = settings.clone();
     let mut closed = false;
+    let mut open_config_folder = false;
 
     ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
         egui::CentralPanel::default().show(ui, |ui| {
@@ -113,7 +128,9 @@ pub fn show(
                     appearance_panel::appearance_section(ui, &mut settings.appearance);
                 }
                 SettingsTab::Layout => appearance_panel::layout_section(ui, &mut settings.layout),
-                SettingsTab::About => about_section(ui, settings),
+                SettingsTab::About => {
+                    open_config_folder = about_section(ui, settings, config);
+                }
             });
         });
 
@@ -128,6 +145,7 @@ pub fn show(
     SettingsEvent {
         changed: *settings != before,
         closed,
+        open_config_folder,
     }
 }
 
@@ -195,7 +213,9 @@ fn date_format_label(format: DateFormat) -> &'static str {
     }
 }
 
-fn about_section(ui: &mut egui::Ui, settings: &mut Settings) {
+/// Returns whether the user asked to open the config folder.
+fn about_section(ui: &mut egui::Ui, settings: &mut Settings, config: &ConfigInfo<'_>) -> bool {
+    let mut open_folder = false;
     egui::Grid::new("about_grid")
         .num_columns(2)
         .spacing([24.0, 6.0])
@@ -211,7 +231,36 @@ fn about_section(ui: &mut egui::Ui, settings: &mut Settings) {
             ui.label("License");
             ui.label(license_text());
             ui.end_row();
+
+            ui.label("Settings file");
+            match config.path {
+                Some(path) => {
+                    ui.vertical(|ui| {
+                        ui.add(egui::Label::new(path.display().to_string()).wrap());
+                        open_folder = ui.button("Open folder").clicked();
+                    });
+                }
+                None => {
+                    ui.weak("None: settings last for this session only");
+                }
+            }
+            ui.end_row();
         });
+
+    if let Some(error) = config.save_error {
+        ui.add_space(8.0);
+        ui.colored_label(ui.visuals().error_fg_color, format!("⚠ {error}"));
+    }
+    if !config.notes.is_empty() {
+        ui.add_space(8.0);
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "Some saved settings couldn't be used:",
+        );
+        for note in config.notes {
+            ui.add(egui::Label::new(format!("• {note}")).wrap());
+        }
+    }
 
     ui.add_space(12.0);
     if ui
@@ -222,7 +271,8 @@ fn about_section(ui: &mut egui::Ui, settings: &mut Settings) {
         *settings = Settings::default();
     }
     ui.add_space(4.0);
-    ui.weak("Settings are not saved between runs yet (Phase 4).");
+    ui.weak("Changes are saved automatically about a second after you make them.");
+    open_folder
 }
 
 /// The `license` field from Cargo.toml, or a clear note when none is set yet.

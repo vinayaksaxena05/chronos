@@ -3,11 +3,11 @@
 A lightweight, customizable desktop clock for Windows 10 and 11, written in Rust with
 [egui](https://github.com/emilk/egui)/eframe.
 
-> **Status:** Phase 3 (customization). The time and date are fully customizable from a
+> **Status:** Phase 4 (persistence). The time and date are fully customizable from a
 > settings window (right-click → Settings…): 12/24-hour, seconds, date format and weekday;
 > any installed font, size and weight; colours; separate opacity for the background, time
-> and date; alignment, text scale and window size. Every change shows live on the clock.
-> Settings are not saved between runs until Phase 4.
+> and date; alignment, text scale and window size. Every change shows live on the clock
+> and is saved to `%APPDATA%\Chronos\config.toml` about a second later.
 
 ## Goals
 
@@ -34,6 +34,63 @@ Enable diagnostic logging in debug builds with `$env:RUST_LOG = "debug"`.
 
 The release binary is written to `target\release\chronos.exe`.
 
+## Configuration
+
+Settings are saved to `%APPDATA%\Chronos\config.toml` (usually
+`C:\Users\<you>\AppData\Roaming\Chronos\config.toml`). Settings → About shows the exact
+path and has an **Open folder** button. The file is created with the defaults on first run:
+
+```toml
+config_version = 1
+
+[clock]
+use_24_hour = true
+show_seconds = true
+show_date = true
+show_weekday = true
+date_format = "d month yyyy"   # or "dd/mm/yyyy", "dd-mm-yyyy", "yyyy-mm-dd"
+
+[typography]
+time_font = "Arial"            # any installed font family
+date_font = "Arial"
+time_size = 64.0               # points, 8–300
+date_size = 18.0               # points, 6–150
+time_weight = 400              # 100–900
+date_weight = 400
+
+[appearance]
+time_color = "#FFFFFF"
+date_color = "#AAAAAA"
+background_color = "#10151F"
+window_opacity = 0.9           # 0.0–1.0, background only
+time_opacity = 1.0
+date_opacity = 0.75
+
+[layout]
+horizontal_align = "center"    # left, center, right
+vertical_align = "center"      # top, center, bottom
+scale = 1.0                    # 0.25–4.0
+window_width = 320.0
+window_height = 110.0
+```
+
+You can edit it while Chronos is closed. Problems are handled without losing the rest of
+the file:
+
+| Problem in the file | What happens |
+|---|---|
+| A value is missing | That value uses its default |
+| A value has the wrong type or an unknown name, e.g. `time_size = "big"` | That value alone falls back to its default |
+| A number is out of range, e.g. `window_opacity = 7` | It's clamped into range (`1.0`) |
+| An unknown setting or section | Ignored |
+| The file isn't valid TOML at all | It's renamed to `config.toml.broken` and the defaults are used |
+| `config_version` is newer than this Chronos | Known values are read and the rest ignored |
+
+Every problem is listed under Settings → About, so it's visible without a console.
+
+To try settings without touching your real ones, point Chronos at another file:
+`$env:CHRONOS_CONFIG = "D:\test\config.toml"`.
+
 ## Architecture
 
 Chronos is one binary split into layered modules with one-way dependencies. The controller
@@ -50,16 +107,16 @@ app.rs + state.rs      controller: owns AppState, routes input, schedules repain
 
 | Module | Responsibility | Introduced |
 |---|---|---|
-| `lib.rs` | Library crate holding the GUI- and OS-independent core (`clock`, later `settings`) | Phase 2 |
+| `lib.rs` | Library crate holding the GUI- and OS-independent core (`clock`, `settings`, `utils`) | Phase 2 |
 | `main.rs` | Entry point: logging setup, launches eframe | Phase 1 |
 | `app.rs` | Application controller: owns `AppState`, routes interaction, window options | Phase 1 |
 | `state.rs` | Centralized `AppState` (settings, clock data, UI flags) | Phase 1 |
 | `clock/` | `engine.rs` reads the system clock, decides what changed and when to update next. `formatter.rs` formats time and date. `data.rs` holds the display-ready `ClockData` | Phase 2 |
 | `renderer/` | `clock_view.rs` draws `ClockData`, aligned and shrunk to fit. `font_manager.rs` loads the chosen system fonts. `appearance.rs` turns colours and opacity into egui colours. Nothing here reads the clock | Phase 2–3 |
-| `settings/` | `model.rs` holds the typed `Settings` (enums for fixed choices, `Rgb` colours). `defaults.rs` and `validation.rs` hold the defaults and range limits, with repairs. TOML persistence comes in Phase 4 | Phase 3–4 |
+| `settings/` | `model.rs` holds the typed `Settings` (enums for fixed choices, `Rgb` colours). `defaults.rs` and `validation.rs` hold the defaults and range limits, with repairs. `manager.rs` loads and saves `config.toml`, and its `ConfigStore` debounces saves | Phase 3–4 |
 | `ui/` | Settings window, a separate OS window created only while open. `settings_window.rs` has the tabs, General and About. `appearance_panel.rs` has Typography, Appearance and Layout | Phase 1–3 |
-| `platform/windows/` | Always-on-top, borderless, click-through, startup, tray: all `unsafe` Win32 code goes here | Phase 5 |
-| `utils/paths.rs` | `%APPDATA%\Chronos` resolution | Phase 4 |
+| `platform/` | OS integration. `open_folder` (Phase 4) opens the config folder in Explorer. Phase 5 adds always-on-top, borderless, click-through, startup and tray under `windows/`, where all `unsafe` Win32 code goes | Phase 4–5 |
+| `utils/paths.rs` | Config file location: `%APPDATA%\Chronos\config.toml`, or `CHRONOS_CONFIG` | Phase 4 |
 
 Modules are added when their code is written, not ahead of time. The library crate
 (`lib.rs`) contains only code with no egui or Windows dependency, so the integration tests
@@ -137,6 +194,30 @@ until it is restored.
 - **The settings window opens beside the clock,** so the clock serves as the live
   preview. There's no separate preview widget, which saves rendering everything twice.
 
+### Persistence
+
+- **TOML via serde, one table per settings group.** Fixed choices are written as readable
+  words (`"center"`, `"dd/mm/yyyy"`) and colours as `#RRGGBB`. Numbers are written in
+  their shortest form (`0.9`, not the `0.8999999761581421` that widening an `f32` gives).
+- **Loading never fails, and checks each value on its own.** The file is merged
+  key by key into the defaults, with each value checked against otherwise-default
+  settings, so one bad value can't discard the rest of the file. The result then goes
+  through the same validation as the settings window.
+- **Saves are debounced and atomic.** Every edit restarts a one-second timer, so dragging a
+  slider for ten seconds produces one write. The controller wakes for the save only if it
+  comes before the next clock tick. The file is written to `config.toml.tmp` and renamed
+  over the old one, so a crash mid-save can't corrupt it. Any unsaved change is written
+  on exit.
+- **Failed saves aren't retried in a loop.** The error is logged and shown under
+  Settings → About, and the next edit tries again.
+- **Resizing the window counts as an edit,** apart from sub-point DPI rounding, so
+  opening the app never triggers a save by itself.
+- **Versioned.** `config_version = 1` is written at the top. A future layout change adds a
+  migration in `manager.rs`. A file from a newer Chronos is still read for the values this
+  version knows.
+- **No database, and no writes on a normal start.** The only startup write is creating
+  the file the first time.
+
 ### Known risks and framework limitations
 
 | Risk | Impact | Mitigation |
@@ -160,6 +241,8 @@ Release build, measured with `tasklist` on Windows 11 with Intel integrated grap
 | 3 | 3.8 MB | ~92 MB, flat | < 1 s over 60 s | +9 MB over Phase 2: DirectWrite (`dwrite.dll`) and the memory-mapped Arial face, at a larger default size (64 pt) |
 | 3, settings open | — | ~131 MB | — | Second OS window with its own GL surface, plus the font-family list |
 | 3, after closing settings | — | ~106 MB, flat | — | Not all freed: the allocator keeps some freed memory, and the font atlas keeps glyphs from the sizes and fonts tried |
+| 4 | 4.1 MB | ~92 MB, flat | 0 s over 60 s | Same as Phase 3 with default settings: loading the config adds nothing measurable. About 101 MB in the first seconds of startup, before Windows trims the working set |
+| 4, 400-wide window, no seconds | — | ~101 MB, flat | 0 s over 30 s | Not yet explained; to be profiled in Phase 6 |
 
 The tick itself adds no measurable memory: the working set stays flat while ticking.
 
@@ -184,13 +267,20 @@ compare it against wgpu (DirectX 12) on the same machine.
 - With the normal title bar still present, a transparent background shows the DWM border
   and shadow around it. Borderless mode comes in Phase 5.
 - Weekday and month names are English only.
+- **One windowless start was seen in Phase 4 testing.** The process was running but its
+  window never appeared. It couldn't be reproduced in six further starts, including three
+  first runs with no config file. It's being watched in Phase 6.
+- A config file with repaired or unknown values is left as it is until the next change is
+  saved. That save rewrites it in the current format, which drops unknown keys (including
+  ones from a newer Chronos).
+- The window position isn't saved yet. It comes with window positioning in Phase 5.
 
 ## Development phases
 
 1. **Foundation**: Cargo project, eframe window, app state ✅
 2. **Clock engine**: time/date retrieval, formatting, tick scheduling ✅
 3. **Customization**: typography, colours, transparency, live preview ✅
-4. Persistence: TOML config in `%APPDATA%\Chronos\config.toml`
+4. **Persistence**: TOML config in `%APPDATA%\Chronos\config.toml` ✅
 5. Native Windows integration: always-on-top, borderless, click-through, startup, tray
 6. Optimization: CPU and memory profiling, sleep/resume, long-running stability
 7. Packaging: icon, standalone executable, install documentation

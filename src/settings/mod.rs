@@ -1,12 +1,16 @@
-//! User preferences: the typed model, its defaults and its validation rules.
-//!
-//! Persistence (TOML load/save) arrives in Phase 4 as `manager.rs`.
+//! User preferences: the typed model, its defaults, its validation rules and
+//! its persistence in `config.toml`.
 
 mod defaults;
+mod manager;
 mod model;
 mod validation;
 
 pub use defaults::DEFAULT_FONT;
+pub use manager::{
+    CONFIG_VERSION, ConfigParseError, ConfigSource, ConfigStore, LoadReport, SAVE_DELAY, load,
+    parse, save, to_toml,
+};
 pub use model::{
     AppearanceSettings, ClockSettings, HorizontalAlign, LayoutSettings, ParseColorError, Rgb,
     Settings, TypographySettings, VerticalAlign,

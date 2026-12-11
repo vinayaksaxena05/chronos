@@ -7,7 +7,9 @@ use crate::ui::settings_window::SettingsUiState;
 /// controller (`ChronosApp`).
 ///
 /// Subsystems receive the parts they need by reference rather than holding
-/// their own copies. A `dirty` flag for debounced saving arrives in Phase 4.
+/// their own copies. Whether settings have unsaved changes (the work order's
+/// `dirty` flag) is tracked by the controller's `ConfigStore`, together with
+/// when they changed, which the debounced save needs.
 #[derive(Debug, Default)]
 pub struct AppState {
     /// The user's preferences. Edited by the settings window, applied by the
@@ -22,4 +24,7 @@ pub struct AppState {
     pub settings_open: bool,
     /// Selected tab and search text of the settings window.
     pub settings_ui: SettingsUiState,
+    /// Problems found in the config file at startup, shown in the settings
+    /// window so they're visible even without a console.
+    pub config_notes: Vec<String>,
 }

@@ -35,16 +35,23 @@ const MONTH_NAMES: [&str; 12] = [
 ];
 
 /// How the date line is laid out (the optional weekday prefix is separate).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+///
+/// In the config file each format is written as a pattern a person can read,
+/// e.g. `date_format = "dd/mm/yyyy"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum DateFormat {
     /// `11 December 2026`
     #[default]
+    #[serde(rename = "d month yyyy")]
     Long,
     /// `11/12/2026`
+    #[serde(rename = "dd/mm/yyyy")]
     DayMonthYearSlash,
     /// `11-12-2026`
+    #[serde(rename = "dd-mm-yyyy")]
     DayMonthYearDash,
     /// `2026-12-11`
+    #[serde(rename = "yyyy-mm-dd")]
     Iso,
 }
 

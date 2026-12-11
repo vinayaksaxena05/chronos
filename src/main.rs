@@ -3,22 +3,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod platform;
 mod renderer;
 mod state;
 mod ui;
-
-use chronos::settings::Settings;
 
 fn main() -> eframe::Result {
     env_logger::init();
     log::info!("starting {} v{}", app::APP_NAME, env!("CARGO_PKG_VERSION"));
 
-    // Phase 4 loads these from the config file.
-    let settings = Settings::default();
+    let startup = app::load_startup();
 
     eframe::run_native(
         app::APP_NAME,
-        app::native_options(&settings),
-        Box::new(|cc| Ok(Box::new(app::ChronosApp::new(cc, settings)))),
+        app::native_options(&startup.settings),
+        Box::new(|cc| Ok(Box::new(app::ChronosApp::new(cc, startup)))),
     )
 }

@@ -2,14 +2,21 @@
 //! routes user interaction. It deliberately holds no clock formatting,
 //! rendering detail or Windows API code; those live in their own modules.
 
+use std::time::Instant;
+
 use chronos::clock::{self, ClockEngine};
-use chronos::settings::{Settings, WINDOW_HEIGHT_RANGE, WINDOW_WIDTH_RANGE};
+use chronos::settings::{
+    self, ConfigSource, ConfigStore, SAVE_DELAY, Settings, WINDOW_HEIGHT_RANGE, WINDOW_WIDTH_RANGE,
+};
+use chronos::utils::paths;
 use eframe::egui;
 
+use crate::platform;
 use crate::renderer::clock_view::ClockView;
 use crate::renderer::font_manager::FontManager;
 use crate::state::AppState;
 use crate::ui;
+use crate::ui::settings_window::ConfigInfo;
 
 pub const APP_NAME: &str = "Chronos";
 
@@ -32,31 +39,95 @@ pub fn native_options(settings: &Settings) -> eframe::NativeOptions {
     }
 }
 
+/// Everything loaded before the window opens.
+pub struct Startup {
+    pub settings: Settings,
+    pub store: ConfigStore,
+    /// Problems with the config file, shown in the settings window.
+    pub notes: Vec<String>,
+}
+
+/// Loads the settings from the config file. Never fails: every problem falls
+/// back to defaults and is reported in `Startup::notes`.
+pub fn load_startup() -> Startup {
+    let Some(path) = paths::config_file() else {
+        let note = "No application data folder was found, so settings are kept for this \
+                    session only."
+            .to_owned();
+        log::warn!("{note}");
+        return Startup {
+            settings: Settings::default(),
+            store: ConfigStore::new(None, SAVE_DELAY),
+            notes: vec![note],
+        };
+    };
+
+    let report = settings::load(&path);
+    let mut notes = report.issues;
+    let mut store = ConfigStore::new(Some(path), SAVE_DELAY);
+    match report.source {
+        ConfigSource::File => log::info!("settings loaded from {}", display_path(&store)),
+        ConfigSource::Missing => {
+            // Write the defaults once so the file exists where users look for it.
+            log::info!("no config file yet; creating {}", display_path(&store));
+            store.save_now(&report.settings);
+        }
+        ConfigSource::Unusable { reason, backup } => {
+            let note = match backup {
+                Some(backup) => format!(
+                    "{reason}. It was renamed to {} and the default settings are in use.",
+                    backup.display()
+                ),
+                None => format!("{reason}. The default settings are in use."),
+            };
+            notes.insert(0, note);
+        }
+    }
+    for note in &notes {
+        log::warn!("config: {note}");
+    }
+
+    Startup {
+        settings: report.settings,
+        store,
+        notes,
+    }
+}
+
+fn display_path(store: &ConfigStore) -> String {
+    store
+        .path()
+        .map_or_else(|| "(none)".to_owned(), |path| path.display().to_string())
+}
+
 pub struct ChronosApp {
     state: AppState,
     clock: ClockEngine,
     fonts: FontManager,
     clock_view: ClockView,
+    config: ConfigStore,
     /// Last window size reported by the OS, used to tell user resizes apart
     /// from size changes made in the settings window.
     observed_window_size: Option<egui::Vec2>,
 }
 
 impl ChronosApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, startup: Startup) -> Self {
         let mut fonts = FontManager::new();
         // Installing the fonts before the first frame means the named font
         // families always exist when the clock is drawn.
-        fonts.apply(&cc.egui_ctx, &settings.typography);
+        fonts.apply(&cc.egui_ctx, &startup.settings.typography);
 
         Self {
-            clock: ClockEngine::new(settings.clock.format_options()),
+            clock: ClockEngine::new(startup.settings.clock.format_options()),
             state: AppState {
-                settings,
+                settings: startup.settings,
+                config_notes: startup.notes,
                 ..AppState::default()
             },
             fonts,
             clock_view: ClockView::default(),
+            config: startup.store,
             observed_window_size: None,
         }
     }
@@ -89,14 +160,27 @@ impl ChronosApp {
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
+        let config = ConfigInfo {
+            path: self.config.path(),
+            save_error: self.config.last_error(),
+            notes: &self.state.config_notes,
+        };
         let event = ui::settings_window::show(
             ctx,
             &mut self.state.settings_ui,
             &mut self.state.settings,
             &mut self.fonts,
+            &config,
         );
         if event.changed {
             self.apply_settings(ctx);
+            self.config.mark_changed(Instant::now());
+        }
+        if event.open_config_folder
+            && let Some(folder) = self.config.path().and_then(|path| path.parent())
+            && let Err(error) = platform::open_folder(folder)
+        {
+            log::warn!("could not open {}: {error}", folder.display());
         }
         if event.closed {
             self.state.settings_open = false;
@@ -128,16 +212,24 @@ impl ChronosApp {
     }
 
     /// Copies the window size into the settings when the user resizes the
-    /// window by dragging its edges.
+    /// window by dragging its edges, and schedules a save.
     fn sync_window_size(&mut self, ctx: &egui::Context) {
         let Some(actual) = ctx.input(|i| i.viewport().inner_rect.map(|rect| rect.size())) else {
             return;
         };
-        if self.observed_window_size != Some(actual) {
-            self.observed_window_size = Some(actual);
-            let layout = &mut self.state.settings.layout;
+        if self.observed_window_size == Some(actual) {
+            return;
+        }
+        self.observed_window_size = Some(actual);
+
+        let layout = &mut self.state.settings.layout;
+        let saved = egui::vec2(layout.window_width, layout.window_height);
+        // Sub-point differences are DPI rounding (e.g. 110 pt is 110.29 pt at
+        // 132% scaling), not a resize worth saving.
+        if (actual - saved).abs().max_elem() > 0.5 {
             layout.window_width = actual.x;
             layout.window_height = actual.y;
+            self.config.mark_changed(Instant::now());
         }
     }
 }
@@ -157,20 +249,32 @@ impl eframe::App for ChronosApp {
             self.settings_window(&ctx);
         }
 
+        let instant = Instant::now();
+        self.config.save_if_due(&self.state.settings, instant);
+
         // egui is reactive: between input events it only redraws when asked.
-        // Asking for exactly one repaint at the next second (or minute)
-        // boundary keeps idle CPU near zero with no timer thread. This runs
-        // only while the window is shown, so a minimised clock stops ticking
-        // and catches up as soon as it is restored.
+        // Asking for exactly one repaint at the next clock tick (or at the
+        // pending save, if that is sooner) keeps idle CPU near zero with no
+        // timer thread. This runs only while the window is shown, so a
+        // minimised clock stops ticking and catches up when restored.
         let next_tick = self.clock.next_update_in(now);
-        log::trace!("frame at {now}, next tick in {next_tick:?}");
-        ui.ctx().request_repaint_after(next_tick);
+        let next_wake = self
+            .config
+            .time_until_save(instant)
+            .map_or(next_tick, |save| save.min(next_tick));
+        log::trace!("frame at {now}, next wake in {next_wake:?}");
+        ui.ctx().request_repaint_after(next_wake);
     }
 
     /// Clear to fully transparent; the clock view paints the background with
     /// the user's colour and opacity.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0; 4]
+    }
+
+    /// Writes any unsaved change before the process exits.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.config.flush(&self.state.settings);
     }
 }
 
