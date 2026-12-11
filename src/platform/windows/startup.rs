@@ -189,11 +189,10 @@ mod tests {
     use super::*;
     use ::windows::Win32::System::Registry::{RegDeleteKeyW, RegDeleteTreeW};
 
-    const TEST_ROOT: &str = r"Software\ChronosTests";
-
-    /// A throwaway key under HKCU\Software, so tests never touch the real
-    /// Run key. Each test gets its own key, deleted when dropped, so tests
-    /// running in parallel can't remove each other's.
+    /// A throwaway key directly under HKCU\Software, so tests never touch the
+    /// real Run key. Each test gets its own top-level key with no shared
+    /// parent: deleting a shared parent while another test (running in
+    /// parallel) creates a key under it made that creation fail.
     struct TestKeys {
         base: String,
         run: String,
@@ -202,7 +201,7 @@ mod tests {
 
     impl TestKeys {
         fn new(name: &str) -> Self {
-            let base = format!(r"{TEST_ROOT}\{}-{name}", std::process::id());
+            let base = format!(r"Software\ChronosTest-{}-{name}", std::process::id());
             Self {
                 run: format!(r"{base}\Run"),
                 approved: format!(r"{base}\Approved"),
@@ -214,13 +213,10 @@ mod tests {
     impl Drop for TestKeys {
         fn drop(&mut self) {
             let base = wide(&self.base);
-            let root = wide(TEST_ROOT);
-            // SAFETY: deletes only this test's key tree, then the shared
-            // parent, which RegDeleteKeyW only removes once it is empty.
+            // SAFETY: deletes only this test's own key tree.
             unsafe {
                 let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(base.as_ptr()));
                 let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(base.as_ptr()));
-                let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(root.as_ptr()));
             }
         }
     }

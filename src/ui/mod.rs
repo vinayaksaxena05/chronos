@@ -2,4 +2,5 @@
 
 pub mod appearance_panel;
 pub mod behaviour_panel;
+pub mod desktop_panel;
 pub mod settings_window;

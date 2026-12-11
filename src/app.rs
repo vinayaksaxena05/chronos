@@ -19,7 +19,8 @@ use crate::renderer::font_manager::FontManager;
 use crate::state::AppState;
 use crate::ui;
 use crate::ui::behaviour_panel::BehaviourInfo;
-use crate::ui::settings_window::ConfigInfo;
+use crate::ui::desktop_panel::DesktopInfo;
+use crate::ui::settings_window::{ConfigInfo, SettingsInfo};
 
 pub const APP_NAME: &str = "Chronos";
 
@@ -105,7 +106,39 @@ struct HotkeyStatus {
     error: Option<String>,
 }
 
-pub struct ChronosApp {
+/// Window mode: runs the floating clock window until it's closed or the user
+/// switches to desktop mode. `unavailable` is why desktop mode isn't in use
+/// although it's switched on, shown in Settings → Desktop and About.
+pub fn run_window_mode(
+    mut startup: Startup,
+    unavailable: Option<String>,
+) -> eframe::Result<crate::desktop::Outcome> {
+    if let Some(reason) = &unavailable {
+        log::warn!("desktop mode unavailable: {reason}");
+        startup.notes.insert(
+            0,
+            format!("Desktop mode is unavailable: {reason}. Using window mode."),
+        );
+    }
+    let switch = std::cell::Cell::new(false);
+    let options = native_options(&startup.settings);
+    eframe::run_native(
+        APP_NAME,
+        options,
+        Box::new(|cc| Ok(Box::new(ChronosApp::new(cc, startup, unavailable, &switch)))),
+    )?;
+    Ok(if switch.get() {
+        crate::desktop::Outcome::SwitchMode
+    } else {
+        crate::desktop::Outcome::Quit
+    })
+}
+
+pub struct ChronosApp<'a> {
+    /// Set when the user switches to desktop mode; the window then closes.
+    switch_mode: &'a std::cell::Cell<bool>,
+    /// Why desktop mode isn't in use although it's switched on.
+    desktop_unavailable: Option<String>,
     state: AppState,
     clock: ClockEngine,
     fonts: FontManager,
@@ -121,15 +154,20 @@ pub struct ChronosApp {
     startup_state: Option<Result<StartupState, String>>,
 }
 
-impl ChronosApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, startup: Startup) -> Self {
+impl<'a> ChronosApp<'a> {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        startup: Startup,
+        desktop_unavailable: Option<String>,
+        switch_mode: &'a std::cell::Cell<bool>,
+    ) -> Self {
         let mut fonts = FontManager::new();
         // Installing the fonts before the first frame means the named font
         // families always exist when the clock is drawn.
         fonts.apply(&cc.egui_ctx, &startup.settings.typography);
 
         platform::guard_hidden_window_against_close();
-        let (shell, shell_error) = match Shell::new(&cc.egui_ctx) {
+        let (shell, shell_error) = match Shell::new(Some(&cc.egui_ctx)) {
             Ok(shell) => (Some(shell), None),
             Err(error) => {
                 log::error!("tray icon unavailable: {error}");
@@ -138,6 +176,8 @@ impl ChronosApp {
         };
 
         Self {
+            switch_mode,
+            desktop_unavailable,
             clock: ClockEngine::new(startup.settings.clock.format_options()),
             window: WindowBehaviour::new(&startup.settings),
             state: AppState {
@@ -202,29 +242,45 @@ impl ChronosApp {
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
-        let config = ConfigInfo {
-            path: self.config.path(),
-            save_error: self.config.last_error(),
-            notes: &self.state.config_notes,
-        };
-        let behaviour = BehaviourInfo {
-            startup: self.startup_state.as_ref(),
-            tray_error: self.shell_error.as_deref(),
-            hotkey_error: self.hotkey.error.as_deref(),
-            click_through_active: self.window.click_through_active(),
+        let desktop_was_on = self.state.settings.desktop.desktop_mode;
+        let info = SettingsInfo {
+            config: ConfigInfo {
+                path: self.config.path(),
+                save_error: self.config.last_error(),
+                notes: &self.state.config_notes,
+            },
+            behaviour: BehaviourInfo {
+                startup: self.startup_state.as_ref(),
+                tray_error: self.shell_error.as_deref(),
+                hotkey_error: self.hotkey.error.as_deref(),
+                click_through_active: self.window.click_through_active(),
+            },
+            desktop: DesktopInfo {
+                active: false,
+                layout: None,
+                unavailable: self.desktop_unavailable.as_deref(),
+            },
         };
         let event = ui::settings_window::show(
             ctx,
             &mut self.state.settings_ui,
             &mut self.state.settings,
             &mut self.fonts,
-            &config,
-            &behaviour,
+            &info,
         );
         if event.changed {
             self.apply_settings(ctx);
             self.config.mark_changed(Instant::now());
         }
+        // Switching on desktop mode (or retrying it) ends window mode; the
+        // settings are saved on exit and desktop mode starts from them.
+        let desktop_now_on = self.state.settings.desktop.desktop_mode;
+        if (desktop_now_on && !desktop_was_on) || (desktop_now_on && event.content.retry_desktop) {
+            self.switch_mode.set(true);
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+        }
+        let closed = event.closed;
+        let event = event.content;
         if let Some(enabled) = event.set_launch_at_startup {
             if let Err(error) = platform::set_launch_at_startup(enabled) {
                 log::error!("{error}");
@@ -239,7 +295,7 @@ impl ChronosApp {
         {
             log::warn!("could not open {}: {error}", folder.display());
         }
-        if event.closed {
+        if closed {
             self.state.settings_open = false;
             self.fonts.release_family_names();
         }
@@ -317,6 +373,7 @@ impl ChronosApp {
             let hotkey_works =
                 self.hotkey.error.is_none() && !behaviour.click_through_hotkey.is_empty();
             shell.set_menu_state(MenuState {
+                desktop_mode: false,
                 always_on_top: behaviour.always_on_top,
                 click_through: self.window.click_through_active(),
                 click_through_hotkey: hotkey_works.then(|| behaviour.click_through_hotkey.clone()),
@@ -325,7 +382,7 @@ impl ChronosApp {
     }
 }
 
-impl eframe::App for ChronosApp {
+impl eframe::App for ChronosApp<'_> {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 

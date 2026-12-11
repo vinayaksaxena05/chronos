@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use super::model::{
-    AppearanceSettings, BehaviourSettings, ClockSettings, LayoutSettings, Settings,
-    TypographySettings,
+    AppearanceSettings, BehaviourSettings, ClockSettings, DesktopSettings, LayoutSettings,
+    Settings, TypographySettings,
 };
 
 /// Version of the config file layout. Bump it when a setting is renamed or
@@ -173,6 +173,7 @@ pub fn to_toml(settings: &Settings) -> Result<String, toml::ser::Error> {
         appearance: &'a AppearanceSettings,
         layout: &'a LayoutSettings,
         behaviour: &'a BehaviourSettings,
+        desktop: &'a DesktopSettings,
     }
 
     let body = toml::to_string(&ConfigFile {
@@ -182,6 +183,7 @@ pub fn to_toml(settings: &Settings) -> Result<String, toml::ser::Error> {
         appearance: &settings.appearance,
         layout: &settings.layout,
         behaviour: &settings.behaviour,
+        desktop: &settings.desktop,
     })?;
     Ok(format!("{HEADER}{body}"))
 }

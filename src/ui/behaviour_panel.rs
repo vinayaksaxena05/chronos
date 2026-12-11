@@ -22,33 +22,48 @@ pub struct BehaviourInfo<'a> {
 }
 
 /// Returns `Some(enabled)` when the user switches launching at sign-in.
+/// `desktop_active`: the clock is on the desktop, where the window options
+/// don't apply (it's never on top and never takes clicks).
 pub fn behaviour_section(
     ui: &mut egui::Ui,
     behaviour: &mut BehaviourSettings,
     info: &BehaviourInfo<'_>,
     hotkey_draft: &mut Option<String>,
+    desktop_active: bool,
 ) -> Option<bool> {
     let mut set_startup = None;
+
+    if desktop_active {
+        ui.weak(
+            "The clock is on the desktop, so it's never on top of applications and never takes \
+             clicks. The window options below apply in window mode (Desktop tab).",
+        );
+        ui.add_space(6.0);
+    }
 
     egui::Grid::new("behaviour_grid")
         .num_columns(2)
         .spacing(GRID_SPACING)
         .show(ui, |ui| {
             ui.label("Window");
-            ui.vertical(|ui| {
-                ui.checkbox(&mut behaviour.always_on_top, "Always on top");
-                ui.checkbox(&mut behaviour.borderless, "Borderless")
-                    .on_hover_text(
-                        "No title bar or frame. Drag the clock to move it, its edges to resize it.",
-                    );
-                ui.checkbox(&mut behaviour.fixed_size, "Fixed size");
-                ui.checkbox(&mut behaviour.remember_position, "Remember position");
+            ui.add_enabled_ui(!desktop_active, |ui| {
+                ui.vertical(|ui| {
+                    ui.checkbox(&mut behaviour.always_on_top, "Always on top");
+                    ui.checkbox(&mut behaviour.borderless, "Borderless")
+                        .on_hover_text(
+                            "No title bar or frame. Drag the clock to move it, its edges to resize it.",
+                        );
+                    ui.checkbox(&mut behaviour.fixed_size, "Fixed size");
+                    ui.checkbox(&mut behaviour.remember_position, "Remember position");
+                });
             });
             ui.end_row();
 
             ui.label("Click-through");
-            ui.vertical(|ui| {
-                click_through_controls(ui, behaviour, info, hotkey_draft);
+            ui.add_enabled_ui(!desktop_active, |ui| {
+                ui.vertical(|ui| {
+                    click_through_controls(ui, behaviour, info, hotkey_draft);
+                });
             });
             ui.end_row();
 

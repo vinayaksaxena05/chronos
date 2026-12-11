@@ -6,8 +6,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::clock::{DateFormat, FormatOptions};
 
 /// All user preferences, grouped the same way as the settings window and the
-/// config file's `[clock]`, `[typography]`, `[appearance]`, `[layout]` and
-/// `[behaviour]` tables. Each group's defaults are in `defaults.rs`.
+/// config file's `[clock]`, `[typography]`, `[appearance]`, `[layout]`,
+/// `[behaviour]` and `[desktop]` tables. Each group's defaults are in
+/// `defaults.rs`.
 ///
 /// Every group is `#[serde(default)]`, so a config file that leaves a value
 /// out gets the default for that value instead of failing to load. That also
@@ -20,9 +21,22 @@ pub struct Settings {
     pub appearance: AppearanceSettings,
     pub layout: LayoutSettings,
     pub behaviour: BehaviourSettings,
+    pub desktop: DesktopSettings,
 }
 
-/// How the clock window behaves on the desktop.
+/// Desktop-layer integration (work order Revision 2). Docking, monitor
+/// selection and margins arrive in Phase 5D.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopSettings {
+    /// Draw the clock on the desktop itself: over the wallpaper, under the
+    /// icons, behind every application, with a fully transparent background.
+    /// When off (or when the desktop can't host it), Chronos uses window mode:
+    /// the floating window configured by `[behaviour]`.
+    pub desktop_mode: bool,
+}
+
+/// How the clock window behaves in window mode (`desktop_mode = false`).
 ///
 /// Launching at sign-in is not stored here: the Windows registry is the source
 /// of truth for it, so turning it off in Task Manager is respected.

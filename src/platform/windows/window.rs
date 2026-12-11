@@ -8,7 +8,7 @@ use ::windows::Win32::Graphics::Gdi::{
 };
 use ::windows::Win32::System::Threading::GetCurrentThreadId;
 use ::windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, EnumThreadWindows, GWLP_WNDPROC, GetClassNameW, GetWindowRect,
+    CallWindowProcW, EnumThreadWindows, GWLP_WNDPROC, GetClassNameW, GetWindowRect, PostMessageW,
     SetWindowLongPtrW, WM_CLOSE, WNDPROC,
 };
 use ::windows::core::BOOL;
@@ -22,17 +22,21 @@ const MIN_VISIBLE: i32 = 48;
 
 static GUARDED: AtomicBool = AtomicBool::new(false);
 static ORIGINAL_PROC: AtomicIsize = AtomicIsize::new(0);
+/// The tray window, which turns `WM_CLOSE` into a clean Quit. Set by `Shell`.
+pub(super) static QUIT_TARGET: AtomicIsize = AtomicIsize::new(0);
 
-/// Stops `WM_CLOSE` from destroying winit's hidden event-target window.
+/// Stops `WM_CLOSE` from destroying winit's hidden event-target window, and
+/// passes the close request on to the tray window instead.
 ///
 /// winit's hidden window is a real top-level window that passes `WM_CLOSE` to
-/// `DefWindowProc`, which destroys it. Tools like `taskkill` (without `/F`)
-/// send `WM_CLOSE` to every top-level window of a process, and if the hidden
-/// window goes first, winit loses its wake-ups and the app freezes instead of
-/// exiting. With this guard the hidden window ignores `WM_CLOSE`; the clock
-/// window and the tray window still receive theirs and close the app cleanly.
+/// `DefWindowProc`, which destroys it. If that happens, winit loses its
+/// wake-ups and the app freezes instead of exiting. Tools like `taskkill`
+/// (without `/F`) close an app by sending `WM_CLOSE` to its top-level windows,
+/// and may pick this one; simply ignoring it would lose the request (seen in
+/// Phase 5B when desktop mode had no other visible window). Forwarding it to
+/// the tray window turns it into the same clean Quit as the tray menu.
 ///
-/// Call once on the UI thread after the event loop exists.
+/// Call on the UI thread after the event loop exists; it guards once.
 pub fn guard_hidden_window_against_close() {
     if GUARDED.swap(true, Ordering::SeqCst) {
         return;
@@ -72,6 +76,14 @@ unsafe extern "system" fn close_guard(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_CLOSE {
+        let tray = QUIT_TARGET.load(Ordering::SeqCst);
+        if tray != 0 {
+            // SAFETY: posting to our own tray window; if it's gone, this fails
+            // harmlessly.
+            unsafe {
+                let _ = PostMessageW(Some(HWND(tray as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
         return LRESULT(0);
     }
     // SAFETY: `ORIGINAL_PROC` holds winit's window procedure, stored before

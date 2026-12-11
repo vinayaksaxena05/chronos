@@ -169,7 +169,13 @@ fn font_status(ui: &mut egui::Ui, status: &FontStatus) {
     }
 }
 
-pub fn appearance_section(ui: &mut egui::Ui, appearance: &mut AppearanceSettings) {
+/// `desktop_active`: the clock is on the desktop, where the background is
+/// always fully transparent.
+pub fn appearance_section(
+    ui: &mut egui::Ui,
+    appearance: &mut AppearanceSettings,
+    desktop_active: bool,
+) {
     egui::Grid::new("appearance_grid")
         .num_columns(3)
         .spacing(GRID_SPACING)
@@ -190,13 +196,24 @@ pub fn appearance_section(ui: &mut egui::Ui, appearance: &mut AppearanceSettings
             ui.end_row();
 
             ui.label("Background");
-            color_button(ui, &mut appearance.background_color);
-            opacity_slider(ui, &mut appearance.window_opacity);
+            ui.add_enabled_ui(!desktop_active, |ui| {
+                color_button(ui, &mut appearance.background_color);
+            });
+            ui.add_enabled_ui(!desktop_active, |ui| {
+                opacity_slider(ui, &mut appearance.window_opacity);
+            });
             ui.end_row();
         });
 
     ui.add_space(8.0);
-    ui.weak("Background opacity only affects the background; text keeps its own opacity.");
+    if desktop_active {
+        ui.weak(
+            "On the desktop the background is always fully transparent: only the time and date \
+             are drawn, over your wallpaper. The background settings apply in window mode.",
+        );
+    } else {
+        ui.weak("Background opacity only affects the background; text keeps its own opacity.");
+    }
 }
 
 fn color_button(ui: &mut egui::Ui, colour: &mut Rgb) {

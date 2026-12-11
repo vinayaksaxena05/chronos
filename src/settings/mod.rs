@@ -14,8 +14,8 @@ pub use manager::{
     parse, save, to_toml,
 };
 pub use model::{
-    AppearanceSettings, BehaviourSettings, ClockSettings, HorizontalAlign, LayoutSettings,
-    ParseColorError, Rgb, Settings, TypographySettings, VerticalAlign,
+    AppearanceSettings, BehaviourSettings, ClockSettings, DesktopSettings, HorizontalAlign,
+    LayoutSettings, ParseColorError, Rgb, Settings, TypographySettings, VerticalAlign,
 };
 pub use validation::{
     DATE_SIZE_RANGE, FONT_WEIGHT_RANGE, OPACITY_RANGE, SCALE_RANGE, TIME_SIZE_RANGE,

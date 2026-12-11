@@ -3,13 +3,13 @@
 A lightweight, customizable desktop clock for Windows 10 and 11, written in Rust with
 [egui](https://github.com/emilk/egui)/eframe.
 
-> **Status:** Phase 5 (Windows integration). A borderless, always-on-top desktop clock
-> that you drag to move and resize from its edges, and that reopens where you left it.
-> A tray icon gives access to Settings, Always on top, Click-through and Quit.
-> Click-through can be toggled with a global hotkey (`Ctrl+Alt+C` by default), and Chronos
-> can start when you sign in. Everything is customizable from the settings window
-> (right-click the clock, or click the tray icon) and is saved to
-> `%APPDATA%\Chronos\config.toml`.
+> **Status:** Revision 2, Phase 5B (desktop-layer integration). By default the clock is
+> part of the Windows desktop: only the time and date are drawn, over the wallpaper and
+> under the desktop icons, with a fully transparent background. Every application covers
+> it, and it never takes a click. Settings open from the tray icon. Window mode, the
+> Phase 5 floating window, remains available and is used, visibly, if the desktop can't
+> host the clock. Docking positions and monitors (5D) and Explorer-restart recovery (5E)
+> are still to come. Settings are saved to `%APPDATA%\Chronos\config.toml`.
 
 ## Goals
 
@@ -107,6 +107,22 @@ To try settings without touching your real ones, point Chronos at another file:
 
 ## Using Chronos
 
+Chronos has two modes, switched in **Settings → Desktop**.
+
+**Desktop mode** (default): the clock is part of the desktop.
+
+| To… | Do this |
+|---|---|
+| Open settings | Click the Chronos tray icon (it may be under the taskbar's **^**) |
+| Quit | Tray icon → right-click → Quit Chronos |
+| Switch to window mode | Settings → Desktop → untick **Show the clock on the desktop** |
+
+The clock can't be clicked or dragged in this mode: desktop icons and the desktop itself
+get every click. Its position currently comes from the saved window position, or the top
+right of the main screen. Docking positions and monitor choice arrive in Phase 5D.
+
+**Window mode** (the Phase 5 floating window):
+
 | To… | Do this |
 |---|---|
 | Move the clock | Drag it anywhere |
@@ -114,10 +130,12 @@ To try settings without touching your real ones, point Chronos at another file:
 | Open settings | Right-click the clock → Settings…, or click the tray icon |
 | Turn click-through on or off | Settings → Behaviour, the tray icon's menu, or `Ctrl+Alt+C` |
 | Quit | Right-click the clock → Quit, or the tray menu → Quit Chronos |
-| Start with Windows | Settings → Behaviour → Startup |
+| Switch to desktop mode | Settings → Desktop → tick **Show the clock on the desktop** |
 
 While click-through is on, the clock ignores the mouse entirely, so the tray icon and the
 hotkey are the way back. Click-through is only switched on while the tray icon exists.
+
+In both modes, **Start with Windows** is under Settings → Behaviour → Startup.
 
 Starting with Windows adds a `Chronos` value under
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (current user only, no admin rights).
@@ -129,28 +147,43 @@ Chronos is one binary split into layered modules with one-way dependencies. The 
 coordinates and the other subsystems don't know about each other.
 
 ```text
-app.rs + state.rs      controller: owns AppState, routes input, schedules repaints
+main.rs                runs desktop mode or window mode until quit or switch
+├── desktop.rs         desktop mode: Win32 message loop + desktop clock;   (5B)
+│                      opens the egui settings app on demand
+├── app.rs + state.rs  window mode: the eframe clock window (Phase 1–5)
 ├── clock/             reads and formats the time and date              (Phase 2)
-├── renderer/          draws prepared clock data                        (Phase 2–3)
+├── renderer/          window mode's egui drawing; font list for Settings (Phase 2–3)
 ├── settings/          typed preferences, validation, TOML persistence  (Phase 3–4)
-├── behaviour.rs       window behaviour via winit: borderless, on top,  (Phase 5)
-│                      click-through, drag/resize, position
-├── ui/                settings window
-└── platform/windows/  Win32 integration: tray, hotkey, startup         (Phase 5)
+├── behaviour.rs       window mode behaviour via winit                  (Phase 5)
+├── ui/                settings window (shared by both modes)
+└── platform/windows/  Win32: desktop host + DirectComposition clock,   (Phase 5–5B)
+                       tray, hotkey, startup
 ```
+
+How the two modes run (see [docs/desktop-integration.md](docs/desktop-integration.md)):
+
+- **Desktop mode** has no egui and no OpenGL while the clock is just showing the time. A
+  blocking Win32 message loop wakes only for the clock's one-shot tick timer, the
+  debounced save timer, or the tray. Opening Settings runs a small eframe app on the same
+  thread with `run_and_return`, so the clock keeps ticking while it's open. Closing it
+  frees its OpenGL context, and it can be reopened any number of times.
+- **Window mode** is the Phase 5 eframe app, unchanged apart from the Desktop tab.
+- **Switching modes** saves the settings and starts the other mode from them, in the same
+  process.
 
 | Module | Responsibility | Introduced |
 |---|---|---|
 | `lib.rs` | Library crate holding the GUI- and OS-independent core (`clock`, `settings`, `utils`) | Phase 2 |
-| `main.rs` | Entry point: logging setup, launches eframe | Phase 1 |
-| `app.rs` | Application controller: owns `AppState`, routes interaction, window options | Phase 1 |
+| `main.rs` | Entry point: logging, DPI awareness, runs desktop or window mode until quit, switching between them | Phase 1, 5B |
+| `desktop.rs` | Desktop-mode controller: the desktop clock's state, timers and drawing, the message loop, tray commands, and the on-demand settings app | 5B |
+| `app.rs` | Window-mode controller: owns `AppState`, routes interaction, window options. Also loads the config at startup | Phase 1 |
 | `state.rs` | Centralized `AppState` (settings, clock data, UI flags) | Phase 1 |
 | `clock/` | `engine.rs` reads the system clock, decides what changed and when to update next. `formatter.rs` formats time and date. `data.rs` holds the display-ready `ClockData` | Phase 2 |
 | `renderer/` | `clock_view.rs` draws `ClockData`, aligned and shrunk to fit. `font_manager.rs` loads the chosen system fonts. `appearance.rs` turns colours and opacity into egui colours. Nothing here reads the clock | Phase 2–3 |
 | `settings/` | `model.rs` holds the typed `Settings` (enums for fixed choices, `Rgb` colours). `defaults.rs` and `validation.rs` hold the defaults and range limits, with repairs. `manager.rs` loads and saves `config.toml`, and its `ConfigStore` debounces saves | Phase 3–4 |
 | `behaviour.rs` | Applies the Behaviour settings through egui viewport commands (sending only what changed), keeps size and position in sync with the settings, moves windows back on-screen, and handles dragging and edge resizing for the borderless window | Phase 5 |
 | `ui/` | Settings window, a separate OS window created only while open. `settings_window.rs` has the tabs, General and About. `appearance_panel.rs` has Typography, Appearance and Layout. `behaviour_panel.rs` has Behaviour | Phase 1–5 |
-| `platform/` | Platform-neutral interface (`ShellCommand`, `StartupState`, `open_folder`). `windows/` holds all the `unsafe` Win32 code: `tray.rs` (tray icon, menu, hotkey), `startup.rs` (Run registry key), `window.rs` (monitor check, `WM_CLOSE` guard) | Phase 4–5 |
+| `platform/` | Platform-neutral interface (`ShellCommand`, `StartupState`, `DesktopScene`, `open_folder`). `windows/` holds all the `unsafe` Win32 code: `desktop_host.rs` (finds the desktop layer), `desktop_window.rs` (the desktop clock window and its timers), `transparency.rs` (DirectComposition surface, Direct2D/DirectWrite text), `tray.rs` (tray icon, menu, hotkey), `startup.rs` (Run registry key), `window.rs` (monitor check, `WM_CLOSE` forwarding) | Phase 4–5B |
 | `utils/` | `paths.rs` finds the config file location (`%APPDATA%\Chronos\config.toml`, or `CHRONOS_CONFIG`). `icon.rs` draws the clock icon used for the window and tray | Phase 4–5 |
 
 Modules are added when their code is written, not ahead of time. The library crate
@@ -316,6 +349,8 @@ Release build, measured with `tasklist` on Windows 11 with Intel integrated grap
 | 4 | 4.1 MB | ~92 MB, flat | 0 s over 60 s | Same as Phase 3 with default settings: loading the config adds nothing measurable. About 101 MB in the first seconds of startup, before Windows trims the working set |
 | 4, 400-wide window, no seconds | — | ~101 MB, flat | 0 s over 30 s | Not yet explained; to be profiled in Phase 6 |
 | 5 | 4.4 MB | ~92 MB, flat | 0 s over 30 s | Same as Phase 4: the tray icon, hotkey and hidden window add nothing measurable. Binary +0.3 MB for the new code and thin LTO (see Known issues) |
+| 5B, desktop mode | 4.5 MB | ~63 MB | 0 s | No OpenGL. Most of the remainder is Direct3D 11 and the Intel driver (DirectComposition needs a D3D device) |
+| 5B, Settings open | — | ~125–140 MB | — | eframe and OpenGL load while Settings is open |
 
 The tick itself adds no measurable memory: the working set stays flat while ticking.
 
@@ -326,6 +361,18 @@ compare it against wgpu (DirectX 12) on the same machine.
 
 ## Known issues
 
+- **Desktop mode doesn't yet recover from an Explorer restart** (Phase 5E). The clock
+  disappears with the old desktop, and a note in Settings says to restart Chronos.
+- **Desktop mode's position is interim.** It reuses window mode's saved position, or
+  falls back to the top right of the main screen. It can't be moved on the desktop itself
+  yet; docking anchors, margins, monitors and reposition mode come in Phase 5D. A position
+  saved by window mode can put the desktop clock under the icon column.
+- **Settings memory stays partly loaded.** After Settings has been opened once, the
+  process keeps eframe's event loop and the OpenGL driver loaded: about 85–90 MB instead
+  of about 63 MB. To be addressed in Phase 6.
+- **A graceful close while Settings is open closes only Settings.** `taskkill` without
+  `/F` sends Settings the close request, and closing Settings never quits Chronos (by
+  design). A second request quits it.
 - **Full LTO crashes the compiler.** With the Phase 5 code, `lto = true` makes rustc
   1.100.1 crash inside LLVM (`STATUS_ILLEGAL_INSTRUCTION`) at `opt-level` `"z"` and `"s"`.
   Builds without LTO or with thin LTO work. Bisecting the new code (tray, `WM_CLOSE` guard,
@@ -357,6 +404,13 @@ compare it against wgpu (DirectX 12) on the same machine.
 3. **Customization**: typography, colours, transparency, live preview ✅
 4. **Persistence**: TOML config in `%APPDATA%\Chronos\config.toml` ✅
 5. **Native Windows integration**: always-on-top, borderless, click-through, startup, tray ✅
+   - **Revision 2: desktop-layer integration** (5A–5F): dock the clock into the desktop
+     itself, behind applications and under the icons, with a fully transparent
+     background. Design and research: [docs/desktop-integration.md](docs/desktop-integration.md).
+     - 5A research ✅ (`examples/desktop_probe.rs`)
+     - 5B desktop-layer integration ✅
+     - 5C full transparency polish, 5D docking and monitors, 5E input modes and
+       recovery, 5F validation matrix
 6. Optimization: CPU and memory profiling, sleep/resume, long-running stability
 7. Packaging: icon, standalone executable, install documentation
 

@@ -14,6 +14,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;
+use std::sync::atomic::Ordering;
 
 use ::windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use ::windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HGDIOBJ};
@@ -41,6 +42,7 @@ use chronos::utils::icon::clock_icon_rgba;
 
 use super::super::{MenuState, PlatformError, ShellCommand};
 use super::wide;
+use super::window::QUIT_TARGET;
 
 /// Message the tray icon sends to the hidden window.
 const TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -58,7 +60,10 @@ const MENU_QUIT: usize = 4;
 struct Shared {
     commands: RefCell<Vec<ShellCommand>>,
     menu: RefCell<MenuState>,
-    egui: egui::Context,
+    /// egui to wake when a command arrives, while an egui window is running.
+    /// Desktop mode's own message loop needs no waking: it checks for
+    /// commands after every message it dispatches.
+    egui: RefCell<Option<egui::Context>>,
     /// `TaskbarCreated`, broadcast when Explorer (re)starts.
     taskbar_created: u32,
     icon: Cell<HICON>,
@@ -67,7 +72,9 @@ struct Shared {
 impl Shared {
     fn push(&self, command: ShellCommand) {
         self.commands.borrow_mut().push(command);
-        self.egui.request_repaint_of(egui::ViewportId::ROOT);
+        if let Some(egui) = self.egui.borrow().as_ref() {
+            egui.request_repaint_of(egui::ViewportId::ROOT);
+        }
     }
 }
 
@@ -80,8 +87,9 @@ pub struct Shell {
 }
 
 impl Shell {
-    /// Creates the hidden window and adds the tray icon.
-    pub fn new(egui: &egui::Context) -> Result<Self, PlatformError> {
+    /// Creates the hidden window and adds the tray icon. `egui`, if given, is
+    /// woken whenever a command arrives (see `set_egui`).
+    pub fn new(egui: Option<&egui::Context>) -> Result<Self, PlatformError> {
         // SAFETY: plain Win32 calls with valid, null-terminated strings and
         // a window procedure that matches `WNDPROC`. `shared` is a leaked Box
         // owned by `Shell` and freed in `Drop` after the window is destroyed
@@ -117,7 +125,7 @@ impl Shell {
             let shared = Box::into_raw(Box::new(Shared {
                 commands: RefCell::new(Vec::new()),
                 menu: RefCell::new(MenuState::default()),
-                egui: egui.clone(),
+                egui: RefCell::new(egui.cloned()),
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
                 icon: Cell::new(create_icon().unwrap_or_default()),
             }));
@@ -133,8 +141,16 @@ impl Shell {
                     "Windows refused to add the tray icon".to_owned(),
                 ));
             }
+            // Close requests reaching winit's hidden window are forwarded here.
+            QUIT_TARGET.store(hwnd.0 as isize, Ordering::SeqCst);
             Ok(shell)
         }
+    }
+
+    /// The egui context to wake when a command arrives, or `None` while no
+    /// egui window is running.
+    pub fn set_egui(&self, egui: Option<egui::Context>) {
+        *self.shared().egui.borrow_mut() = egui;
     }
 
     /// Commands queued since the last call, oldest first.
@@ -188,6 +204,12 @@ impl Drop for Shell {
         // SAFETY: tears down in reverse order of creation. `GWLP_USERDATA` is
         // cleared before the window is destroyed, so the window procedure
         // stops using `shared` before it's freed.
+        let _ = QUIT_TARGET.compare_exchange(
+            self.hwnd.0 as isize,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
         unsafe {
             let data = icon_data(self.hwnd, HICON::default());
             let _ = Shell_NotifyIconW(NIM_DELETE, &data);
@@ -263,24 +285,30 @@ fn show_menu(hwnd: HWND, shared: &Shared) -> Option<ShellCommand> {
     // buffers outlive the calls that read them.
     unsafe {
         let menu: HMENU = CreatePopupMenu().ok()?;
-        let built = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings…"))
-            .and_then(|()| AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()))
-            .and_then(|()| {
-                AppendMenuW(
-                    menu,
-                    MF_STRING | checked(state.always_on_top),
-                    MENU_ALWAYS_ON_TOP,
-                    w!("Always on top"),
-                )
-            })
-            .and_then(|()| {
-                AppendMenuW(
-                    menu,
-                    MF_STRING | checked(state.click_through),
-                    MENU_CLICK_THROUGH,
-                    PCWSTR(click_through_label.as_ptr()),
-                )
-            })
+        let mut built = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings…"));
+        // In desktop mode the clock is part of the desktop: it's never on top
+        // and never takes clicks, so those window-mode items don't apply.
+        if !state.desktop_mode {
+            built = built
+                .and_then(|()| AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()))
+                .and_then(|()| {
+                    AppendMenuW(
+                        menu,
+                        MF_STRING | checked(state.always_on_top),
+                        MENU_ALWAYS_ON_TOP,
+                        w!("Always on top"),
+                    )
+                })
+                .and_then(|()| {
+                    AppendMenuW(
+                        menu,
+                        MF_STRING | checked(state.click_through),
+                        MENU_CLICK_THROUGH,
+                        PCWSTR(click_through_label.as_ptr()),
+                    )
+                });
+        }
+        let built = built
             .and_then(|()| AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()))
             .and_then(|()| AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit Chronos")));
         if built.is_err() {

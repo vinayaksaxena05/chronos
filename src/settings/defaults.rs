@@ -4,9 +4,17 @@
 use crate::clock::DateFormat;
 
 use super::model::{
-    AppearanceSettings, BehaviourSettings, ClockSettings, HorizontalAlign, LayoutSettings, Rgb,
-    TypographySettings, VerticalAlign,
+    AppearanceSettings, BehaviourSettings, ClockSettings, DesktopSettings, HorizontalAlign,
+    LayoutSettings, Rgb, TypographySettings, VerticalAlign,
 };
+
+impl Default for DesktopSettings {
+    /// Desktop mode by default: Chronos is a desktop widget. It falls back
+    /// to window mode, visibly, only where the desktop can't host it.
+    fn default() -> Self {
+        Self { desktop_mode: true }
+    }
+}
 
 /// Installed on every Windows 10/11 machine, and its digits are all the same
 /// width, so the time doesn't shift sideways as it ticks.
