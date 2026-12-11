@@ -4,13 +4,31 @@
 use crate::clock::DateFormat;
 
 use super::model::{
-    AppearanceSettings, ClockSettings, HorizontalAlign, LayoutSettings, Rgb, TypographySettings,
-    VerticalAlign,
+    AppearanceSettings, BehaviourSettings, ClockSettings, HorizontalAlign, LayoutSettings, Rgb,
+    TypographySettings, VerticalAlign,
 };
 
 /// Installed on every Windows 10/11 machine, and its digits are all the same
 /// width, so the time doesn't shift sideways as it ticks.
 pub const DEFAULT_FONT: &str = "Arial";
+
+/// Toggles click-through. Rarely used by other applications.
+pub const DEFAULT_CLICK_THROUGH_HOTKEY: &str = "Ctrl+Alt+C";
+
+impl Default for BehaviourSettings {
+    /// A desktop widget: borderless, above other windows, staying where it
+    /// was put. Click-through starts off so a new user can always reach it.
+    fn default() -> Self {
+        Self {
+            always_on_top: true,
+            borderless: true,
+            click_through: false,
+            remember_position: true,
+            fixed_size: false,
+            click_through_hotkey: DEFAULT_CLICK_THROUGH_HOTKEY.to_owned(),
+        }
+    }
+}
 
 impl Default for ClockSettings {
     fn default() -> Self {
@@ -58,6 +76,8 @@ impl Default for LayoutSettings {
             scale: 1.0,
             window_width: 320.0,
             window_height: 110.0,
+            window_x: None,
+            window_y: None,
         }
     }
 }

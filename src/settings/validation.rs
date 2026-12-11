@@ -7,8 +7,9 @@
 use std::fmt;
 use std::ops::RangeInclusive;
 
-use super::defaults::DEFAULT_FONT;
-use super::model::{Settings, TypographySettings};
+use super::defaults::{DEFAULT_CLICK_THROUGH_HOTKEY, DEFAULT_FONT};
+use super::hotkey::Hotkey;
+use super::model::{BehaviourSettings, Settings, TypographySettings};
 
 pub const TIME_SIZE_RANGE: RangeInclusive<f32> = 8.0..=300.0;
 pub const DATE_SIZE_RANGE: RangeInclusive<f32> = 6.0..=150.0;
@@ -17,6 +18,9 @@ pub const OPACITY_RANGE: RangeInclusive<f32> = 0.0..=1.0;
 pub const SCALE_RANGE: RangeInclusive<f32> = 0.25..=4.0;
 pub const WINDOW_WIDTH_RANGE: RangeInclusive<f32> = 160.0..=8192.0;
 pub const WINDOW_HEIGHT_RANGE: RangeInclusive<f32> = 60.0..=8192.0;
+/// Window positions further than this from the origin can't be on any real
+/// desktop; they come from a damaged or hand-edited file.
+pub const WINDOW_POSITION_LIMIT: f32 = 100_000.0;
 /// Longer than any real font family name; guards against garbage input.
 const MAX_FONT_NAME_LEN: usize = 128;
 
@@ -109,8 +113,47 @@ impl Settings {
             "layout.window_height",
             &mut issues,
         );
+        check_position(&mut l.window_x, "layout.window_x", &mut issues);
+        check_position(&mut l.window_y, "layout.window_y", &mut issues);
+
+        repair_hotkey(&mut self.behaviour, &mut issues);
 
         issues
+    }
+}
+
+/// A position that is not a plausible desktop coordinate is forgotten, so
+/// Windows places the window instead.
+fn check_position(value: &mut Option<f32>, field: &'static str, issues: &mut Vec<ValidationIssue>) {
+    if let Some(original) = *value
+        && !(original.is_finite() && original.abs() <= WINDOW_POSITION_LIMIT)
+    {
+        *value = None;
+        issues.push(ValidationIssue {
+            field,
+            problem: format!("{original} is not a usable position; Windows will place the window"),
+        });
+    }
+}
+
+/// An unparseable hotkey falls back to the default; a valid one is rewritten
+/// in canonical form (`ctrl + alt + c` becomes `Ctrl+Alt+C`). Empty means no
+/// hotkey and is left alone.
+fn repair_hotkey(behaviour: &mut BehaviourSettings, issues: &mut Vec<ValidationIssue>) {
+    let text = behaviour.click_through_hotkey.trim();
+    if text.is_empty() {
+        behaviour.click_through_hotkey.clear();
+        return;
+    }
+    match text.parse::<Hotkey>() {
+        Ok(hotkey) => behaviour.click_through_hotkey = hotkey.to_string(),
+        Err(error) => {
+            issues.push(ValidationIssue {
+                field: "behaviour.click_through_hotkey",
+                problem: format!("{error}; using {DEFAULT_CLICK_THROUGH_HOTKEY}"),
+            });
+            behaviour.click_through_hotkey = DEFAULT_CLICK_THROUGH_HOTKEY.to_owned();
+        }
     }
 }
 

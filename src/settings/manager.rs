@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use super::model::{
-    AppearanceSettings, ClockSettings, LayoutSettings, Settings, TypographySettings,
+    AppearanceSettings, BehaviourSettings, ClockSettings, LayoutSettings, Settings,
+    TypographySettings,
 };
 
 /// Version of the config file layout. Bump it when a setting is renamed or
@@ -120,11 +121,12 @@ pub fn parse(text: &str) -> Result<(Settings, Vec<String>), ConfigParseError> {
     let mut issues = Vec::new();
     check_version(user.remove("config_version"), &mut issues);
 
-    let defaults = defaults_table()?;
+    let defaults = settings_table(&Settings::default())?;
+    let known = settings_table(&with_every_optional_value())?;
     let mut merged = defaults.clone();
 
     for (section, value) in user {
-        let Some(toml::Value::Table(merged_section)) = merged.get_mut(&section) else {
+        let Some(toml::Value::Table(known_section)) = known.get(&section) else {
             issues.push(format!("unknown section [{section}] ignored"));
             continue;
         };
@@ -133,10 +135,13 @@ pub fn parse(text: &str) -> Result<(Settings, Vec<String>), ConfigParseError> {
             continue;
         };
         for (key, value) in user_section {
-            if !merged_section.contains_key(&key) {
+            if !known_section.contains_key(&key) {
                 issues.push(format!("unknown setting {section}.{key} ignored"));
                 continue;
             }
+            let Some(toml::Value::Table(merged_section)) = merged.get_mut(&section) else {
+                continue;
+            };
             // Try each value on its own against the defaults, so one bad value
             // can't take the rest of the file down with it.
             match accepts(&defaults, &section, &key, &value) {
@@ -167,6 +172,7 @@ pub fn to_toml(settings: &Settings) -> Result<String, toml::ser::Error> {
         typography: &'a TypographySettings,
         appearance: &'a AppearanceSettings,
         layout: &'a LayoutSettings,
+        behaviour: &'a BehaviourSettings,
     }
 
     let body = toml::to_string(&ConfigFile {
@@ -175,6 +181,7 @@ pub fn to_toml(settings: &Settings) -> Result<String, toml::ser::Error> {
         typography: &settings.typography,
         appearance: &settings.appearance,
         layout: &settings.layout,
+        behaviour: &settings.behaviour,
     })?;
     Ok(format!("{HEADER}{body}"))
 }
@@ -309,18 +316,28 @@ fn check_version(value: Option<toml::Value>, issues: &mut Vec<String>) {
     }
 }
 
-/// The default settings as a TOML table: the base every loaded file is
-/// merged into, so every key a file leaves out keeps its default.
-fn defaults_table() -> Result<toml::Table, ConfigParseError> {
-    match toml::Value::try_from(Settings::default()) {
+/// `settings` as a TOML table. For the defaults this is the base every loaded
+/// file is merged into, so every key a file leaves out keeps its default.
+fn settings_table(settings: &Settings) -> Result<toml::Table, ConfigParseError> {
+    match toml::Value::try_from(settings) {
         Ok(toml::Value::Table(table)) => Ok(table),
         Ok(_) => Err(ConfigParseError(
-            "default settings did not serialize to a table".to_owned(),
+            "settings did not serialize to a table".to_owned(),
         )),
         Err(error) => Err(ConfigParseError(format!(
-            "default settings could not be serialized: {error}"
+            "settings could not be serialized: {error}"
         ))),
     }
+}
+
+/// Settings with every optional value present. Optional values are left out
+/// of the file when unset, so the defaults alone don't list every key a file
+/// may contain; this does.
+fn with_every_optional_value() -> Settings {
+    let mut settings = Settings::default();
+    settings.layout.window_x = Some(0.0);
+    settings.layout.window_y = Some(0.0);
+    settings
 }
 
 /// Whether `value` is acceptable for `section.key`, checked on its own

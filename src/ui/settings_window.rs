@@ -2,8 +2,7 @@
 //! exists only while open.
 //!
 //! It edits `Settings` in place. Every change is visible immediately on the
-//! clock itself, which serves as the live preview. Behaviour settings arrive
-//! in Phase 5.
+//! clock itself, which serves as the live preview.
 
 use std::path::Path;
 
@@ -13,9 +12,16 @@ use chronos::clock::DateFormat;
 use chronos::settings::{ClockSettings, Settings};
 
 use super::appearance_panel;
+use super::behaviour_panel::{self, BehaviourInfo};
 use crate::renderer::font_manager::FontManager;
 
-const SETTINGS_SIZE: [f32; 2] = [440.0, 400.0];
+/// The settings window's viewport, e.g. to bring it to the front.
+pub fn viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("chronos_settings")
+}
+
+/// Wide enough for all six tabs on one row.
+const SETTINGS_SIZE: [f32; 2] = [500.0, 400.0];
 /// Gap between the clock and the settings window, in points.
 const WINDOW_GAP: f32 = 12.0;
 
@@ -26,15 +32,17 @@ pub enum SettingsTab {
     Typography,
     Appearance,
     Layout,
+    Behaviour,
     About,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 5] = [
+    const ALL: [SettingsTab; 6] = [
         Self::General,
         Self::Typography,
         Self::Appearance,
         Self::Layout,
+        Self::Behaviour,
         Self::About,
     ];
 
@@ -44,6 +52,7 @@ impl SettingsTab {
             Self::Typography => "Typography",
             Self::Appearance => "Appearance",
             Self::Layout => "Layout",
+            Self::Behaviour => "Behaviour",
             Self::About => "About",
         }
     }
@@ -54,6 +63,8 @@ impl SettingsTab {
 pub struct SettingsUiState {
     tab: SettingsTab,
     font_filter: String,
+    /// Text in the hotkey box, which may be mid-edit and not yet valid.
+    hotkey_draft: Option<String>,
     /// Where the window opened, chosen beside the clock so the clock stays
     /// visible as a live preview. Cleared on close, so it reopens beside the
     /// clock even if the clock has moved.
@@ -69,6 +80,8 @@ pub struct SettingsEvent {
     pub closed: bool,
     /// The user asked to see the config file in the file manager.
     pub open_config_folder: bool,
+    /// The user switched launching at sign-in on or off.
+    pub set_launch_at_startup: Option<bool>,
 }
 
 /// Read-only facts about settings persistence, shown on the About tab.
@@ -90,8 +103,9 @@ pub fn show(
     settings: &mut Settings,
     fonts: &mut FontManager,
     config: &ConfigInfo<'_>,
+    behaviour: &BehaviourInfo<'_>,
 ) -> SettingsEvent {
-    let viewport_id = egui::ViewportId::from_hash_of("chronos_settings");
+    let viewport_id = viewport_id();
     let position = *ui_state
         .position
         .get_or_insert_with(|| position_beside_clock(ctx));
@@ -106,10 +120,12 @@ pub fn show(
     let before = settings.clone();
     let mut closed = false;
     let mut open_config_folder = false;
+    let mut set_launch_at_startup = None;
 
     ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.horizontal(|ui| {
+            // Wraps onto a second row if the window is made narrow.
+            ui.horizontal_wrapped(|ui| {
                 for tab in SettingsTab::ALL {
                     ui.selectable_value(&mut ui_state.tab, tab, tab.label());
                 }
@@ -128,6 +144,14 @@ pub fn show(
                     appearance_panel::appearance_section(ui, &mut settings.appearance);
                 }
                 SettingsTab::Layout => appearance_panel::layout_section(ui, &mut settings.layout),
+                SettingsTab::Behaviour => {
+                    set_launch_at_startup = behaviour_panel::behaviour_section(
+                        ui,
+                        &mut settings.behaviour,
+                        behaviour,
+                        &mut ui_state.hotkey_draft,
+                    );
+                }
                 SettingsTab::About => {
                     open_config_folder = about_section(ui, settings, config);
                 }
@@ -141,11 +165,13 @@ pub fn show(
 
     if closed {
         ui_state.position = None;
+        ui_state.hotkey_draft = None;
     }
     SettingsEvent {
         changed: *settings != before,
         closed,
         open_config_folder,
+        set_launch_at_startup,
     }
 }
 

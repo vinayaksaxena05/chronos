@@ -6,16 +6,19 @@ use std::time::Instant;
 
 use chronos::clock::{self, ClockEngine};
 use chronos::settings::{
-    self, ConfigSource, ConfigStore, SAVE_DELAY, Settings, WINDOW_HEIGHT_RANGE, WINDOW_WIDTH_RANGE,
+    self, ConfigSource, ConfigStore, Hotkey, SAVE_DELAY, Settings, WINDOW_HEIGHT_RANGE,
+    WINDOW_WIDTH_RANGE,
 };
 use chronos::utils::paths;
 use eframe::egui;
 
-use crate::platform;
+use crate::behaviour::{self, WindowBehaviour};
+use crate::platform::{self, MenuState, Shell, ShellCommand, StartupState};
 use crate::renderer::clock_view::ClockView;
 use crate::renderer::font_manager::FontManager;
 use crate::state::AppState;
 use crate::ui;
+use crate::ui::behaviour_panel::BehaviourInfo;
 use crate::ui::settings_window::ConfigInfo;
 
 pub const APP_NAME: &str = "Chronos";
@@ -25,15 +28,9 @@ const MIN_WINDOW_SIZE: [f32; 2] = [*WINDOW_WIDTH_RANGE.start(), *WINDOW_HEIGHT_R
 
 /// Window and renderer configuration for the main clock window.
 pub fn native_options(settings: &Settings) -> eframe::NativeOptions {
-    let layout = &settings.layout;
     eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(APP_NAME)
-            .with_inner_size([layout.window_width, layout.window_height])
-            .with_min_inner_size(MIN_WINDOW_SIZE)
-            // Per-pixel alpha: the background is painted with its own
-            // opacity and the text with its own, so they fade independently.
-            .with_transparent(true),
+        viewport: behaviour::viewport_builder(settings, APP_NAME)
+            .with_min_inner_size(MIN_WINDOW_SIZE),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     }
@@ -100,15 +97,28 @@ fn display_path(store: &ConfigStore) -> String {
         .map_or_else(|| "(none)".to_owned(), |path| path.display().to_string())
 }
 
+/// The global click-through shortcut as last registered.
+#[derive(Debug, Default)]
+struct HotkeyStatus {
+    /// The setting text that was last registered (or attempted).
+    applied: Option<String>,
+    error: Option<String>,
+}
+
 pub struct ChronosApp {
     state: AppState,
     clock: ClockEngine,
     fonts: FontManager,
     clock_view: ClockView,
     config: ConfigStore,
-    /// Last window size reported by the OS, used to tell user resizes apart
-    /// from size changes made in the settings window.
-    observed_window_size: Option<egui::Vec2>,
+    window: WindowBehaviour,
+    /// The tray icon and hotkey; `None` if Windows refused to create them, in
+    /// which case click-through stays off (there'd be no way to undo it).
+    shell: Option<Shell>,
+    shell_error: Option<String>,
+    hotkey: HotkeyStatus,
+    /// Read from the registry each time the settings window opens.
+    startup_state: Option<Result<StartupState, String>>,
 }
 
 impl ChronosApp {
@@ -118,8 +128,18 @@ impl ChronosApp {
         // families always exist when the clock is drawn.
         fonts.apply(&cc.egui_ctx, &startup.settings.typography);
 
+        platform::guard_hidden_window_against_close();
+        let (shell, shell_error) = match Shell::new(&cc.egui_ctx) {
+            Ok(shell) => (Some(shell), None),
+            Err(error) => {
+                log::error!("tray icon unavailable: {error}");
+                (None, Some(error.to_string()))
+            }
+        };
+
         Self {
             clock: ClockEngine::new(startup.settings.clock.format_options()),
+            window: WindowBehaviour::new(&startup.settings),
             state: AppState {
                 settings: startup.settings,
                 config_notes: startup.notes,
@@ -128,7 +148,10 @@ impl ChronosApp {
             fonts,
             clock_view: ClockView::default(),
             config: startup.store,
-            observed_window_size: None,
+            shell,
+            shell_error,
+            hotkey: HotkeyStatus::default(),
+            startup_state: None,
         }
     }
 
@@ -142,15 +165,18 @@ impl ChronosApp {
             &self.fonts,
         );
 
-        // The whole window is a right-click target for the context menu.
+        // The whole window is the target for the context menu and, when
+        // borderless, for moving and resizing.
         let response = ui.interact(
             rect,
             ui.make_persistent_id("main_window_area"),
-            egui::Sense::click(),
+            egui::Sense::click_and_drag(),
         );
+        self.window
+            .handle_pointer(ui, &response, &self.state.settings);
         response.context_menu(|ui| {
             if ui.button("Settings…").clicked() {
-                self.state.settings_open = true;
+                self.open_settings(ui.ctx());
                 ui.close();
             }
             if ui.button("Quit").clicked() {
@@ -159,11 +185,33 @@ impl ChronosApp {
         });
     }
 
+    fn open_settings(&mut self, ctx: &egui::Context) {
+        if self.state.settings_open {
+            ctx.send_viewport_cmd_to(
+                ui::settings_window::viewport_id(),
+                egui::ViewportCommand::Focus,
+            );
+        } else {
+            self.state.settings_open = true;
+            self.refresh_startup_state();
+        }
+    }
+
+    fn refresh_startup_state(&mut self) {
+        self.startup_state = Some(platform::startup_state().map_err(|error| error.to_string()));
+    }
+
     fn settings_window(&mut self, ctx: &egui::Context) {
         let config = ConfigInfo {
             path: self.config.path(),
             save_error: self.config.last_error(),
             notes: &self.state.config_notes,
+        };
+        let behaviour = BehaviourInfo {
+            startup: self.startup_state.as_ref(),
+            tray_error: self.shell_error.as_deref(),
+            hotkey_error: self.hotkey.error.as_deref(),
+            click_through_active: self.window.click_through_active(),
         };
         let event = ui::settings_window::show(
             ctx,
@@ -171,10 +219,19 @@ impl ChronosApp {
             &mut self.state.settings,
             &mut self.fonts,
             &config,
+            &behaviour,
         );
         if event.changed {
             self.apply_settings(ctx);
             self.config.mark_changed(Instant::now());
+        }
+        if let Some(enabled) = event.set_launch_at_startup {
+            if let Err(error) = platform::set_launch_at_startup(enabled) {
+                log::error!("{error}");
+                self.startup_state = Some(Err(error.to_string()));
+            } else {
+                self.refresh_startup_state();
+            }
         }
         if event.open_config_folder
             && let Some(folder) = self.config.path().and_then(|path| path.parent())
@@ -200,10 +257,8 @@ impl ChronosApp {
         self.fonts.apply(ctx, &settings.typography);
 
         let wanted = egui::vec2(settings.layout.window_width, settings.layout.window_height);
-        let differs = self
-            .observed_window_size
-            .is_none_or(|actual| (actual - wanted).abs().max_elem() > 0.5);
-        if differs {
+        let actual = ctx.input(|i| i.viewport().inner_rect.map(|rect| rect.size()));
+        if actual.is_none_or(|actual| (actual - wanted).abs().max_elem() > 0.5) {
             ctx.send_viewport_cmd_to(
                 egui::ViewportId::ROOT,
                 egui::ViewportCommand::InnerSize(wanted),
@@ -211,41 +266,93 @@ impl ChronosApp {
         }
     }
 
-    /// Copies the window size into the settings when the user resizes the
-    /// window by dragging its edges, and schedules a save.
-    fn sync_window_size(&mut self, ctx: &egui::Context) {
-        let Some(actual) = ctx.input(|i| i.viewport().inner_rect.map(|rect| rect.size())) else {
+    /// Handles clicks on the tray icon and menu, the hotkey, and Windows
+    /// asking the app to close.
+    fn handle_shell_commands(&mut self, ctx: &egui::Context) {
+        let Some(shell) = &self.shell else {
             return;
         };
-        if self.observed_window_size == Some(actual) {
+        for command in shell.take_commands() {
+            log::debug!("shell command {command:?}");
+            let behaviour = &mut self.state.settings.behaviour;
+            match command {
+                ShellCommand::OpenSettings => self.open_settings(ctx),
+                ShellCommand::ToggleAlwaysOnTop => {
+                    behaviour.always_on_top = !behaviour.always_on_top;
+                    self.config.mark_changed(Instant::now());
+                }
+                ShellCommand::ToggleClickThrough => {
+                    behaviour.click_through = !behaviour.click_through;
+                    self.config.mark_changed(Instant::now());
+                }
+                ShellCommand::Quit => {
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    /// Registers the click-through hotkey when the setting changes.
+    fn apply_hotkey(&mut self) {
+        let wanted = &self.state.settings.behaviour.click_through_hotkey;
+        if self.hotkey.applied.as_ref() == Some(wanted) {
             return;
         }
-        self.observed_window_size = Some(actual);
+        self.hotkey.applied = Some(wanted.clone());
+        let Some(shell) = &mut self.shell else {
+            return;
+        };
+        // Validation keeps the setting either empty or a valid hotkey.
+        let hotkey = wanted.parse::<Hotkey>().ok();
+        self.hotkey.error = shell.set_hotkey(hotkey.as_ref()).err().map(|error| {
+            log::warn!("click-through hotkey: {error}");
+            error.to_string()
+        });
+    }
 
-        let layout = &mut self.state.settings.layout;
-        let saved = egui::vec2(layout.window_width, layout.window_height);
-        // Sub-point differences are DPI rounding (e.g. 110 pt is 110.29 pt at
-        // 132% scaling), not a resize worth saving.
-        if (actual - saved).abs().max_elem() > 0.5 {
-            layout.window_width = actual.x;
-            layout.window_height = actual.y;
-            self.config.mark_changed(Instant::now());
+    /// Keeps the tray menu's check marks in step with the settings.
+    fn update_menu(&self) {
+        if let Some(shell) = &self.shell {
+            let behaviour = &self.state.settings.behaviour;
+            let hotkey_works =
+                self.hotkey.error.is_none() && !behaviour.click_through_hotkey.is_empty();
+            shell.set_menu_state(MenuState {
+                always_on_top: behaviour.always_on_top,
+                click_through: self.window.click_through_active(),
+                click_through_hotkey: hotkey_works.then(|| behaviour.click_through_hotkey.clone()),
+            });
         }
     }
 }
 
 impl eframe::App for ChronosApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
         // One system clock read per frame, shared by the update and the
         // schedule below.
         let now = clock::local_now();
         self.clock.update(now, &mut self.state.clock_data);
-        self.sync_window_size(ui.ctx());
+
+        self.handle_shell_commands(&ctx);
+        self.apply_hotkey();
+        self.window
+            .apply(&ctx, &self.state.settings, self.shell.is_some());
+        self.update_menu();
+        if let Some(note) = self
+            .window
+            .ensure_reachable(&ctx, platform::window_is_reachable(frame))
+        {
+            log::warn!("{note}");
+            self.state.config_notes.push(note);
+        }
+        if self.window.sync_geometry(&ctx, &mut self.state.settings) {
+            self.config.mark_changed(Instant::now());
+        }
 
         self.main_window(ui);
 
         if self.state.settings_open {
-            let ctx = ui.ctx().clone();
             self.settings_window(&ctx);
         }
 
@@ -255,15 +362,16 @@ impl eframe::App for ChronosApp {
         // egui is reactive: between input events it only redraws when asked.
         // Asking for exactly one repaint at the next clock tick (or at the
         // pending save, if that is sooner) keeps idle CPU near zero with no
-        // timer thread. This runs only while the window is shown, so a
-        // minimised clock stops ticking and catches up when restored.
+        // timer thread. The tray and hotkey wake it directly when used. This
+        // runs only while the window is shown, so a minimised clock stops
+        // ticking and catches up when restored.
         let next_tick = self.clock.next_update_in(now);
         let next_wake = self
             .config
             .time_until_save(instant)
             .map_or(next_tick, |save| save.min(next_tick));
         log::trace!("frame at {now}, next wake in {next_wake:?}");
-        ui.ctx().request_repaint_after(next_wake);
+        ctx.request_repaint_after(next_wake);
     }
 
     /// Clear to fully transparent; the clock view paints the background with
@@ -272,7 +380,8 @@ impl eframe::App for ChronosApp {
         [0.0; 4]
     }
 
-    /// Writes any unsaved change before the process exits.
+    /// Writes any unsaved change before the process exits. The tray icon is
+    /// removed when `shell` is dropped.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.config.flush(&self.state.settings);
     }

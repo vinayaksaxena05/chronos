@@ -228,8 +228,10 @@ dependencies = [
  "env_logger",
  "fontique",
  "log",
+ "raw-window-handle",
  "serde",
  "toml",
+ "windows",
 ]
 
 [[package]]

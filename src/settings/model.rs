@@ -6,12 +6,12 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::clock::{DateFormat, FormatOptions};
 
 /// All user preferences, grouped the same way as the settings window and the
-/// config file's `[clock]`, `[typography]`, `[appearance]` and `[layout]`
-/// tables. Window behaviour settings arrive in Phase 5.
-/// Each group's defaults are in `defaults.rs`.
+/// config file's `[clock]`, `[typography]`, `[appearance]`, `[layout]` and
+/// `[behaviour]` tables. Each group's defaults are in `defaults.rs`.
 ///
 /// Every group is `#[serde(default)]`, so a config file that leaves a value
-/// out gets the default for that value instead of failing to load.
+/// out gets the default for that value instead of failing to load. That also
+/// keeps older config files compatible as settings are added.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -19,6 +19,29 @@ pub struct Settings {
     pub typography: TypographySettings,
     pub appearance: AppearanceSettings,
     pub layout: LayoutSettings,
+    pub behaviour: BehaviourSettings,
+}
+
+/// How the clock window behaves on the desktop.
+///
+/// Launching at sign-in is not stored here: the Windows registry is the source
+/// of truth for it, so turning it off in Task Manager is respected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BehaviourSettings {
+    pub always_on_top: bool,
+    /// No title bar or frame; drag anywhere on the clock to move it.
+    pub borderless: bool,
+    /// Mouse clicks pass through the clock to whatever is behind it. Turned
+    /// off from the tray icon or `click_through_hotkey`.
+    pub click_through: bool,
+    /// Reopen where the window was last placed.
+    pub remember_position: bool,
+    /// Lock the window size so it can't be resized by dragging its edges.
+    pub fixed_size: bool,
+    /// Global shortcut that toggles click-through, e.g. `Ctrl+Alt+C`. Empty
+    /// disables it.
+    pub click_through_hotkey: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +114,19 @@ pub struct LayoutSettings {
     pub window_width: f32,
     #[serde(serialize_with = "tidy_f32")]
     pub window_height: f32,
+    /// Clock window position (top-left of the frame) in logical points.
+    /// `None` until the window has been moved, or when
+    /// `BehaviourSettings::remember_position` is off; Windows then places it.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "tidy_option_f32"
+    )]
+    pub window_x: Option<f32>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "tidy_option_f32"
+    )]
+    pub window_y: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -125,6 +161,15 @@ impl VerticalAlign {
 fn tidy_f32<S: Serializer>(value: &f32, serializer: S) -> Result<S::Ok, S::Error> {
     let shortest: f64 = value.to_string().parse().unwrap_or(f64::from(*value));
     serializer.serialize_f64(shortest)
+}
+
+/// `tidy_f32` for optional values. `None` is skipped by
+/// `skip_serializing_if`, since TOML has no null.
+fn tidy_option_f32<S: Serializer>(value: &Option<f32>, serializer: S) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(value) => tidy_f32(value, serializer),
+        None => serializer.serialize_none(),
+    }
 }
 
 /// An sRGB colour, written as `#RRGGBB` in the config file.
