@@ -364,3 +364,19 @@ fn default_location_is_chronos_config_toml() {
     let path = paths::config_file().expect("an application data folder");
     assert!(path.ends_with("Chronos/config.toml"), "{}", path.display());
 }
+
+#[test]
+fn desktop_placement_round_trips_including_the_monitor() {
+    let mut s = Settings::default();
+    s.desktop.dock_position = chronos::settings::DockPosition::Custom;
+    s.desktop.monitor = Some(r"\\.\DISPLAY2".to_owned());
+    s.desktop.margin_x = 12.0;
+    s.desktop.custom_x = 300.0;
+    s.desktop.custom_y = 450.0;
+    s.desktop.snap_to_edges = false;
+
+    let text = to_toml(&s).expect("serialize");
+    let (loaded, issues) = parse_ok(&text);
+    assert_eq!(loaded, s);
+    assert!(issues.is_empty(), "{issues:?}");
+}

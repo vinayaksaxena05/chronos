@@ -490,3 +490,80 @@ shortcut, and a second one would need a new setting.
 | Handle left alone | ✅ Present at ~102 s, gone at ~125 s |
 | Graceful close request while the handle is up | ✅ Handle finished cleanly; the next requests closed Settings, then quit |
 | Log | ✅ No warnings or errors outside the restart itself |
+
+## 15. Phase 5F: validation matrix
+
+The work order's validation table, run on Windows 11 build 26300 (one 3200 × 2000
+monitor at 175%, release build, test config). "You" means the user checked it by hand:
+the automation used here can only left-click the desktop.
+
+| # | Test | Expected result | Result | How it was checked |
+|---|---|---|---|---|
+| 1 | Open desktop | Clock appears on desktop | ✅ | Screenshot; zoomed into the whole clock area: only text, no box or tint |
+| 2 | Open browser | Browser covers clock | ✅ | A separate Edge window (throwaway profile) hid the part of the clock it overlapped |
+| 3 | Open full-screen application | Clock does not cover application | ✅ | Edge started with `--start-fullscreen`: nothing of the clock showed |
+| 4 | Minimize application | Clock becomes visible again | ✅ | Maximised File Explorer window minimised; clock reappeared |
+| 5 | Click desktop icon | Icon remains interactive | ✅ | Clicked an icon lying over the clock's digits: it was selected |
+| 6 | Right-click desktop | Context menu works | ✅ | You |
+| 7 | Drag desktop icons | Normal interaction works | ✅ | You |
+| 8 | Change wallpaper | No opaque rectangle appears | ✅ after a fix | You. First run: the clock **disappeared** (see below). Fixed build: clock stayed visible, no box |
+| 9 | Change clock font | Clock updates immediately | ✅ | Courier New → Algerian in Settings; the desktop clock changed at once |
+| 10 | Change text opacity | Only text opacity changes | ✅ | Time to 16%: time faded, date stayed at 75%, no background appeared |
+| 11 | Restart Chronos | Position is restored | ✅ | Custom position saved as 548 logical px; reattached at 959 px (× 1.75) |
+| 12 | Restart Explorer | Clock recovers | ✅ | Phase 5E: clock and tray icon back on the first try |
+| 13 | Disconnect selected monitor | Clock moves to primary monitor | ✅ simulated | One monitor here: config pointed at `\\.\DISPLAY9`. Clock on the primary; Settings says "not connected; using the primary". Exposed a bug (below) |
+| 14 | Change display resolution | Clock maintains valid placement | ⚠️ not tested on screen | Placement is recomputed on every tick and clamped into the work area (unit-tested). Changing the resolution wasn't approved for this run |
+| 15 | Enable click-through | Desktop interaction remains unaffected | ✅ | Desktop mode is click-through by construction: test 5's click went to the icon, not the clock. Window mode's click-through is unchanged since Phase 5 |
+| 16 | Enter reposition mode | Clock can be moved | ✅ | Move clock… → dragged → Esc; saved as a custom position |
+| — | Windows 10 | All of the above | ❌ not run | No Windows 10 machine or VM available |
+
+### Problems found and fixed in 5F
+
+1. **A wallpaper change hid the clock.**
+   - **Cause:** changing the wallpaper made Explorer create a new wallpaper `WorkerW`
+     directly below the icon view, so above the clock. The clock was placed below the
+     icon view only once, when it attached.
+   - **Fix:** an out-of-context `EVENT_OBJECT_REORDER` hook on Explorer's process
+     (`SetWinEventHook`). It's delivered through our message loop, with no polling. When
+     the host's children are reordered and the clock is no longer directly below the
+     icon view, it's put back.
+   - **Verified:** after the fix, a wallpaper change logged "the desktop was reordered;
+     putting the clock back below the icons". The probe then showed the order icon view,
+     clock, new `WorkerW`.
+2. **The chosen monitor was dropped when the config file loaded.**
+   - **Cause:** the loader's list of known settings is generated from a settings object
+     with every optional value filled in. Phase 5D's `desktop.monitor` was missing from
+     it, so a saved monitor was reported as an unknown setting and ignored on the next
+     start.
+   - **Fix:** fill it in. A round-trip test for all `[desktop]` values now guards it.
+
+### Unsupported shell configurations
+
+These fall back to window mode with the reason shown in Settings → Desktop. Nothing falls
+back silently (see §7):
+
+- Explorer replacements (any shell without `Progman` / `SHELLDLL_DefView`).
+- Sessions where Explorer isn't running (for example some RDP or kiosk setups).
+- A future Windows desktop layout that matches neither known layout.
+
+Tools that change the desktop's window order may be undone by the reorder hook, which
+keeps the clock directly below the icon view on the 24H2+ layout.
+
+### Architecture after Revision 2
+
+```mermaid
+flowchart TB
+    main["main.rs: mode loop"] -->|desktop_mode on| desk["desktop.rs: Win32 message loop"]
+    main -->|off, or desktop unavailable| win["app.rs: eframe window mode"]
+    desk --> tray["tray.rs: tray icon, menu, TaskbarCreated"]
+    desk --> clock["desktop_window.rs: clock child window + reorder hook"]
+    desk -.->|on demand| settings["eframe Settings window"]
+    clock --> host["desktop_host.rs: finds Progman / WorkerW"]
+    clock --> comp["transparency.rs: DirectComposition + Direct2D/DirectWrite"]
+    desk --> dock["settings/docking.rs: placement and snapping"]
+```
+
+Window stacking on the 24H2+ layout, top to bottom: application windows, then (inside
+`Progman`) `SHELLDLL_DefView` with the icons, then the Chronos clock, then the wallpaper
+`WorkerW`. The reposition handle is the only top-level Chronos window in desktop mode,
+and it exists only while the user is moving the clock.

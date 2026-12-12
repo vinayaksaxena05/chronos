@@ -158,7 +158,11 @@ mod probe {
                     let child_class = class_of(child);
                     if matches!(
                         child_class.as_str(),
-                        "SHELLDLL_DefView" | "SysListView32" | "WorkerW" | "ChronosProbe"
+                        "SHELLDLL_DefView"
+                            | "SysListView32"
+                            | "WorkerW"
+                            | "ChronosProbe"
+                            | "ChronosDesktopClock"
                     ) {
                         println!("        child {}", describe(child));
                     }

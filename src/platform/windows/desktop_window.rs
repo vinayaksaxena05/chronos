@@ -10,6 +10,7 @@
 //! debounced settings save. The window procedure turns them into
 //! `DesktopEvent`s for the controller's handler.
 
+use std::cell::Cell;
 use std::mem::size_of;
 use std::time::Duration;
 
@@ -22,17 +23,19 @@ use ::windows::Win32::Graphics::Gdi::{
     TRANSPARENT,
 };
 use ::windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use ::windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use ::windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use ::windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
 use ::windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect, GetParent,
-    GetWindowLongPtrW, GetWindowRect, HTCAPTION, IDC_SIZEALL, IsWindow, KillTimer, LWA_ALPHA,
-    LoadCursorW, MONITORINFOF_PRIMARY, RegisterClassExW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, WM_CLOSE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_MOVE, WM_NCHITTEST,
-    WM_NCLBUTTONDBLCLK, WM_NCRBUTTONUP, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_CHILD,
-    WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EVENT_OBJECT_REORDER, GW_HWNDPREV,
+    GWLP_USERDATA, GetClientRect, GetParent, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, HTCAPTION, IDC_SIZEALL, IsWindow, KillTimer, LWA_ALPHA, LoadCursorW,
+    MONITORINFOF_PRIMARY, RegisterClassExW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_MOVE,
+    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONUP, WM_PAINT, WM_SETCURSOR, WM_TIMER,
+    WNDCLASSEXW, WS_CHILD, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use ::windows::core::{BOOL, w};
 
@@ -78,6 +81,9 @@ pub struct DesktopClock {
     handler: *mut Handler,
     /// The reposition handle, while the user is moving the clock.
     overlay: Option<HWND>,
+    /// Tells us when Explorer reorders the host's children (24H2+ layout
+    /// only), so the clock can go back below the icon view.
+    reorder_hook: Option<HWINEVENTHOOK>,
 }
 
 impl DesktopClock {
@@ -148,6 +154,9 @@ impl DesktopClock {
                 bounds,
                 handler,
                 overlay: None,
+                reorder_hook: host
+                    .below
+                    .and_then(|below| watch_stacking(host.parent, hwnd, below)),
             })
         }
     }
@@ -301,6 +310,20 @@ impl Drop for DesktopClock {
     fn drop(&mut self) {
         // SAFETY: detach the handler before freeing it, so the window
         // procedure can't reach freed memory; then destroy the window.
+        if let Some(hook) = self.reorder_hook.take() {
+            // SAFETY: our own hook; afterwards the callback can no longer run.
+            unsafe {
+                let _ = UnhookWinEvent(hook);
+            }
+            // Only our own entry: on re-attach the new clock registers before
+            // the old one is dropped.
+            if STACKING
+                .get()
+                .is_some_and(|(_, clock, _)| clock == self.hwnd)
+            {
+                STACKING.set(None);
+            }
+        }
         self.end_reposition();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TICK_TIMER);
@@ -323,6 +346,76 @@ unsafe extern "system" fn window_proc(
     }
     // SAFETY: default handling for everything else.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+thread_local! {
+    /// (host, clock, sibling the clock belongs directly below) for the reorder
+    /// hook, which runs on this thread from the message loop.
+    static STACKING: Cell<Option<(HWND, HWND, HWND)>> = const { Cell::new(None) };
+}
+
+/// Explorer reorders the host's children at runtime: measured on build 26300,
+/// changing the wallpaper puts the wallpaper `WorkerW` directly below the icon
+/// view, above the clock, hiding it. Watches for reorders in Explorer's
+/// process (an out-of-context event hook, delivered through our message loop:
+/// no polling) and puts the clock back each time.
+fn watch_stacking(host: HWND, clock: HWND, below: HWND) -> Option<HWINEVENTHOOK> {
+    let mut pid = 0u32;
+    // SAFETY: plain queries and hook registration; the hook is removed in
+    // Drop before the windows it refers to are forgotten.
+    unsafe {
+        GetWindowThreadProcessId(host, Some(&mut pid));
+        let hook = SetWinEventHook(
+            EVENT_OBJECT_REORDER,
+            EVENT_OBJECT_REORDER,
+            None,
+            Some(on_reorder),
+            pid,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        if hook.is_invalid() {
+            log::warn!(
+                "can't watch the desktop's window order; a wallpaper change may hide the clock"
+            );
+            return None;
+        }
+        STACKING.set(Some((host, clock, below)));
+        Some(hook)
+    }
+}
+
+unsafe extern "system" fn on_reorder(
+    _: HWINEVENTHOOK,
+    _: u32,
+    hwnd: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    let Some((host, clock, below)) = STACKING.get() else {
+        return;
+    };
+    if hwnd != host {
+        return;
+    }
+    // SAFETY: queries and a Z-order change on our own window.
+    unsafe {
+        if GetWindow(clock, GW_HWNDPREV).is_ok_and(|above| above == below) {
+            return;
+        }
+        log::info!("the desktop was reordered; putting the clock back below the icons");
+        let _ = SetWindowPos(
+            clock,
+            Some(below),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
+    }
 }
 
 /// Turns one of our one-shot timers into its event. Returns false for timers

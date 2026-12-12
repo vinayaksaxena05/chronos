@@ -339,6 +339,7 @@ fn with_every_optional_value() -> Settings {
     let mut settings = Settings::default();
     settings.layout.window_x = Some(0.0);
     settings.layout.window_y = Some(0.0);
+    settings.desktop.monitor = Some(String::new());
     settings
 }
 

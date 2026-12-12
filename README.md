@@ -3,7 +3,8 @@
 A lightweight, customizable desktop clock for Windows 10 and 11, written in Rust with
 [egui](https://github.com/emilk/egui)/eframe.
 
-> **Status:** Revision 2, Phase 5B (desktop-layer integration). By default the clock is
+> **Status:** Revision 2 (desktop-layer integration) complete on Windows 11; its validation
+> matrix is in [docs/desktop-integration.md](docs/desktop-integration.md#15-phase-5f-validation-matrix). By default the clock is
 > part of the Windows desktop: only the time and date are drawn, over the wallpaper and
 > under the desktop icons, with a fully transparent background. Every application covers
 > it, and it never takes a click. Settings open from the tray icon. Window mode, the
@@ -377,6 +378,11 @@ compare it against wgpu (DirectX 12) on the same machine.
 
 ## Known issues
 
+- **Not validated on Windows 10.** The classic desktop layout is implemented from research
+  but hasn't run on a Windows 10 machine. Changing the display resolution also hasn't been
+  tested on screen (placement is recomputed every tick and unit-tested).
+- **rustc 1.100.1 occasionally crashes** (`STATUS_ACCESS_VIOLATION`) during a release
+  build. Running the build again succeeds; it isn't caused by Chronos's code.
 - **The Settings window can lag a drag.** After moving the clock with the handle, an
   open Settings window shows the new position once the mouse passes over it.
 - **Settings memory stays partly loaded.** After Settings has been opened once, the
@@ -423,8 +429,8 @@ compare it against wgpu (DirectX 12) on the same machine.
      - 5B desktop-layer integration ✅
      - 5D docking, monitors, margins and reposition mode ✅
      - 5E Explorer-restart recovery and reposition-handle behaviour ✅
-     - 5F validation matrix (including 5C's transparency checks over different
-       wallpapers)
+     - 5F validation matrix ✅ (Windows 11; Windows 10 not available), including 5C's
+       transparency checks over different wallpapers
 6. Optimization: CPU and memory profiling, sleep/resume, long-running stability
 7. Packaging: icon, standalone executable, install documentation
 
