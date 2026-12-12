@@ -29,10 +29,11 @@ use ::windows::Win32::UI::Shell::{
 use ::windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW,
-    HICON, HMENU, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostMessageW,
-    RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, SetWindowLongPtrW,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CLOSE, WM_HOTKEY,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    HICON, HMENU, ICONINFO, KillTimer, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    PostMessageW, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    WM_APP, WM_CLOSE, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use ::windows::core::{PCWSTR, w};
 use eframe::egui;
@@ -48,6 +49,8 @@ use super::window::QUIT_TARGET;
 const TRAY_CALLBACK: u32 = WM_APP + 1;
 const TRAY_ICON_ID: u32 = 1;
 const HOTKEY_ID: i32 = 1;
+/// Timer on the tray window that asks the app to re-attach the desktop clock.
+const REATTACH_TIMER: usize = 1;
 
 const MENU_SETTINGS: usize = 1;
 const MENU_ALWAYS_ON_TOP: usize = 2;
@@ -59,6 +62,8 @@ const MENU_REPOSITION: usize = 5;
 /// window's `GWLP_USERDATA`. Only touched on the UI thread; cells keep every
 /// borrow short so a re-entrant message can't conflict with one in progress.
 struct Shared {
+    /// The tray window, posted a wake-up when a command is queued.
+    hwnd: HWND,
     commands: RefCell<Vec<ShellCommand>>,
     menu: RefCell<MenuState>,
     /// egui to wake when a command arrives, while an egui window is running.
@@ -75,6 +80,14 @@ impl Shared {
         self.commands.borrow_mut().push(command);
         if let Some(egui) = self.egui.borrow().as_ref() {
             egui.request_repaint_of(egui::ViewportId::ROOT);
+        } else {
+            // Sent messages (the tray callback, Explorer's broadcasts) are
+            // handled inside `GetMessageW` without making it return, so desktop
+            // mode's loop wouldn't see the command until some later message.
+            // SAFETY: posting to our own window.
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            }
         }
     }
 }
@@ -124,6 +137,7 @@ impl Shell {
             )?;
 
             let shared = Box::into_raw(Box::new(Shared {
+                hwnd,
                 commands: RefCell::new(Vec::new()),
                 menu: RefCell::new(MenuState::default()),
                 egui: RefCell::new(egui.cloned()),
@@ -157,6 +171,17 @@ impl Shell {
     /// Commands queued since the last call, oldest first.
     pub fn take_commands(&self) -> Vec<ShellCommand> {
         self.shared().commands.take()
+    }
+
+    /// Queues `ShellCommand::ReattachDesktop` after `delay`, replacing any
+    /// pending one. The tray window survives Explorer restarts, unlike the
+    /// desktop clock, so retries are timed here.
+    pub fn schedule_reattach(&self, delay: std::time::Duration) {
+        let ms = delay.as_millis().clamp(10, 3_600_000) as u32;
+        // SAFETY: our own window and timer id.
+        unsafe {
+            SetTimer(Some(self.hwnd), REATTACH_TIMER, ms, None);
+        }
     }
 
     /// What the tray menu shows as checked the next time it opens.
@@ -264,8 +289,20 @@ unsafe extern "system" fn window_proc(
             shared.push(ShellCommand::Quit);
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == REATTACH_TIMER => {
+            // SAFETY: our own one-shot timer.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), REATTACH_TIMER);
+            }
+            shared.push(ShellCommand::ReattachDesktop);
+            LRESULT(0)
+        }
+        // Explorer (re)started: the old taskbar and desktop are gone, taking
+        // the tray icon and the desktop clock with them.
         _ if msg == shared.taskbar_created && msg != 0 => {
-            add_icon(hwnd, shared.icon.get());
+            let restored = add_icon(hwnd, shared.icon.get());
+            log::info!("Explorer announced a new taskbar; tray icon restored: {restored}");
+            shared.push(ShellCommand::ReattachDesktop);
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -290,8 +327,18 @@ fn show_menu(hwnd: HWND, shared: &Shared) -> Option<ShellCommand> {
         // In desktop mode the clock is part of the desktop: it's never on top
         // and never takes clicks, so those window-mode items don't apply.
         if state.desktop_mode {
-            built = built
-                .and_then(|()| AppendMenuW(menu, MF_STRING, MENU_REPOSITION, w!("Move clock…")));
+            built = built.and_then(|()| {
+                AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    MENU_REPOSITION,
+                    if state.repositioning {
+                        w!("Finish moving")
+                    } else {
+                        w!("Move clock…")
+                    },
+                )
+            });
         } else {
             built = built
                 .and_then(|()| AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()))

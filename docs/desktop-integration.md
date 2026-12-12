@@ -438,3 +438,55 @@ monitor at 175%):
 Snapping, multi-monitor choice and DPI scaling are covered by unit tests with a
 two-monitor, mixed-DPI layout. They weren't tested on real hardware: this machine has one
 monitor.
+
+## 14. Phase 5E results
+
+**Explorer-restart recovery:**
+
+- **Trigger:** Explorer's `TaskbarCreated` broadcast, which the tray window already
+  handled (to restore the tray icon). It now also queues `ReattachDesktop`. A clock tick
+  that finds the clock detached does the same, for a desktop lost without a restart.
+- **Re-attaching:** discovery runs again and a new clock window and composition target
+  are created. Everything happens outside the clock window's own message handling, so the
+  old window is never freed while it's running code.
+- **Backoff:** Explorer announces its taskbar before its desktop is always complete, so a
+  failed attempt is retried after 1 s, 2 s, 4 s … up to 60 s, using a timer on the tray
+  window. The tray window survives the restart; the clock window doesn't.
+- **While waiting:** Settings → Desktop shows that the clock is reconnecting.
+
+**Bug found and fixed (from Phase 5):** the first restart test failed silently. Explorer
+delivers `TaskbarCreated`, and the tray icon's own callbacks, as *sent* messages.
+`GetMessageW` runs those inside its wait without returning, and desktop mode's loop only
+looked at queued commands after `GetMessageW` returned. With the clock window gone,
+nothing else arrived, so the command sat unread. The same flaw could delay a real tray
+click until the next clock tick (up to a minute with seconds hidden). Fix, in the shared
+code: queueing a command now posts a `WM_NULL` wake-up to the tray window whenever no egui
+window is running.
+
+While investigating, we also found that on build 26300 the clock window vanishes with the
+old desktop **without** receiving `WM_DESTROY`. Nothing that relies on the clock window's
+own messages can detect the loss.
+
+**Reposition handle:**
+
+- The tray item toggles between **Move clock…** and **Finish moving**.
+- The handle closes itself after 2 minutes without a drag, so a forgotten one never stays
+  on top of everything.
+- `WM_CLOSE` on the handle (for example `taskkill` without `/F`) finishes cleanly. Before
+  this fix it destroyed the handle behind the controller's back and left the tray menu
+  saying "Finish moving".
+
+No reposition hotkey was added. The existing hotkey is window mode's click-through
+shortcut, and a second one would need a new setting.
+
+**Verified on Windows 11 build 26300** (release build, test config):
+
+| Check | Result |
+|---|---|
+| `taskkill /f /im explorer.exe`, then `explorer.exe` | ✅ "Explorer announced a new taskbar; tray icon restored: true", then "desktop clock re-attached", first try, within 15 s |
+| Clock on the new desktop | ✅ Seen on screen, in its docked position |
+| Tray after the restart | ✅ A tray click opens Settings; Desktop tab shows no reconnecting warning |
+| Re-attach while Explorer is still down | ✅ Retries at 1 s, 2 s, 4 s, then attached (seen in an intermediate build) |
+| Handle left alone | ✅ Present at ~102 s, gone at ~125 s |
+| Graceful close request while the handle is up | ✅ Handle finished cleanly; the next requests closed Settings, then quit |
+| Log | ✅ No warnings or errors outside the restart itself |

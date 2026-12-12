@@ -29,7 +29,7 @@ use ::windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowRect, HTCAPTION, IDC_SIZEALL, IsWindow, KillTimer, LWA_ALPHA,
     LoadCursorW, MONITORINFOF_PRIMARY, RegisterClassExW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_MOVE, WM_NCHITTEST,
+    SetWindowLongPtrW, SetWindowPos, WM_CLOSE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_MOVE, WM_NCHITTEST,
     WM_NCLBUTTONDBLCLK, WM_NCRBUTTONUP, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_CHILD,
     WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     WS_VISIBLE,
@@ -47,6 +47,9 @@ const DROP_TIMER: usize = 3;
 const DONE_TIMER: usize = 4;
 /// Opacity of the reposition handle, 0–255: the clock shows through it.
 const HANDLE_ALPHA: u8 = 120;
+/// The reposition handle closes itself after this long without a drag, so
+/// a forgotten one never stays on top of everything.
+const HANDLE_TIMEOUT_MS: u32 = 120_000;
 
 /// Handles an event; returns `false` if it couldn't right now, in which case
 /// the same event is delivered again shortly.
@@ -393,6 +396,7 @@ fn create_overlay(bounds: PixelRect, handler: *mut Handler) -> ::windows::core::
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, handler as isize);
         let _ = SetForegroundWindow(hwnd);
+        SetTimer(Some(hwnd), DONE_TIMER, HANDLE_TIMEOUT_MS, None);
         Ok(hwnd)
     }
 }
@@ -428,8 +432,14 @@ unsafe extern "system" fn overlay_proc(
             unsafe { deliver(hwnd, DesktopEvent::Moved { x, y }) };
             return LRESULT(0);
         }
-        WM_EXITSIZEMOVE => return defer(DROP_TIMER),
-        WM_NCLBUTTONDBLCLK | WM_NCRBUTTONUP => return defer(DONE_TIMER),
+        WM_EXITSIZEMOVE => {
+            // SAFETY: our own window; restarts the inactivity timeout.
+            unsafe { SetTimer(Some(hwnd), DONE_TIMER, HANDLE_TIMEOUT_MS, None) };
+            return defer(DROP_TIMER);
+        }
+        // WM_CLOSE: e.g. `taskkill` without /F; finish cleanly instead of letting
+        // DefWindowProc destroy the handle behind the controller's back.
+        WM_NCLBUTTONDBLCLK | WM_NCRBUTTONUP | WM_CLOSE => return defer(DONE_TIMER),
         WM_KEYDOWN if [VK_ESCAPE.0, VK_RETURN.0].contains(&(wparam.0 as u16)) => {
             return defer(DONE_TIMER);
         }

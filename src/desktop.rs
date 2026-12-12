@@ -10,7 +10,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chronos::clock::{self, ClockData, ClockEngine};
 use chronos::settings::{
@@ -34,6 +34,9 @@ use crate::ui::settings_window::{
 /// How close (in logical pixels) a dropped clock must be to a dock position
 /// to snap to it.
 const SNAP_DISTANCE: f32 = 40.0;
+/// First and longest wait between attempts to re-attach to a new desktop.
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+const MAX_RETRY: Duration = Duration::from_secs(60);
 
 /// How a run of one mode ended.
 #[derive(Debug)]
@@ -54,23 +57,29 @@ struct DesktopRuntime {
     data: ClockData,
     clock: DesktopClock,
     layout: String,
-    /// Set once the clock has been found detached from the desktop.
-    detached: bool,
+    /// Why the clock is currently off the desktop (Explorer restarted and
+    /// re-attaching hasn't succeeded yet); shown in Settings.
+    lost: Option<String>,
+    /// Set when a tick finds the clock detached; the loops re-attach it
+    /// (never from inside the clock window's own message handling).
+    reattach_due: bool,
+    /// Wait before the next re-attach attempt; doubles up to `MAX_RETRY`.
+    retry_delay: Duration,
 }
 
 impl DesktopRuntime {
     /// Brings the text up to date, redraws if it changed (or `force`), and
     /// schedules the next tick.
     fn tick(&mut self, force: bool) {
-        if !self.detached && !self.clock.is_attached() {
-            // Explorer restarting recreates the desktop and takes our window
-            // with it. Automatic recovery is Phase 5E; until then, say so.
-            self.detached = true;
-            let note = "The clock lost its place on the desktop (Explorer may have restarted). \
-                        Quit and start Chronos again to restore it."
-                .to_owned();
-            log::warn!("{note}");
-            self.notes.push(note);
+        if !self.clock.is_attached() {
+            // Explorer restarting destroys the desktop and our window with it;
+            // `reattach` builds a new one. Nothing to draw on until then.
+            if self.lost.is_none() {
+                log::warn!("the clock lost its place on the desktop; re-attaching");
+                self.lost = Some("reconnecting to the desktop".to_owned());
+                self.reattach_due = true;
+            }
+            return;
         }
         // Monitors, scaling and the taskbar can change at any time, and a desktop
         // child window isn't told; re-placing every tick costs microseconds.
@@ -173,10 +182,27 @@ pub fn run(startup: Startup) -> Outcome {
         data: ClockData::default(),
         clock,
         layout,
-        detached: false,
+        lost: None,
+        reattach_due: false,
+        retry_delay: FIRST_RETRY,
     }));
+    install_handler(&runtime);
+    runtime.borrow_mut().tick(true);
 
-    let weak = Rc::downgrade(&runtime);
+    let outcome = message_loop(&runtime, &shell);
+
+    let mut runtime = runtime.borrow_mut();
+    let DesktopRuntime {
+        config, settings, ..
+    } = &mut *runtime;
+    config.flush(settings);
+    outcome
+}
+
+/// Routes the clock window's events to the runtime. Called again whenever
+/// the clock window is recreated.
+fn install_handler(runtime: &Rc<RefCell<DesktopRuntime>>) {
+    let weak = Rc::downgrade(runtime);
     runtime.borrow_mut().clock.set_handler(move |event| {
         let Some(runtime) = weak.upgrade() else {
             return true;
@@ -195,16 +221,62 @@ pub fn run(startup: Startup) -> Outcome {
         }
         true
     });
-    runtime.borrow_mut().tick(true);
+}
 
-    let outcome = message_loop(&runtime, &shell);
+/// Re-attaches the clock if it lost its place on the desktop. Explorer
+/// announces a restart before its new desktop is complete, so a failure is
+/// retried with backoff (1 s, 2 s, 4 s … 60 s) until it works.
+fn reattach(runtime: &Rc<RefCell<DesktopRuntime>>, shell: &Shell) {
+    let mut state = runtime.borrow_mut();
+    state.reattach_due = false;
+    if state.clock.is_attached() {
+        return;
+    }
+    let created = clock_bounds(&state.settings)
+        .ok_or_else(|| "Windows reported no monitors".to_owned())
+        .and_then(|bounds| DesktopClock::create(bounds).map_err(|error| error.to_string()));
+    match created {
+        Ok(clock) => {
+            log::info!("desktop clock re-attached");
+            state.layout = clock.layout();
+            state.clock = clock;
+            state.lost = None;
+            state.retry_delay = FIRST_RETRY;
+            drop(state);
+            install_handler(runtime);
+            runtime.borrow_mut().tick(true);
+        }
+        Err(error) => {
+            let delay = state.retry_delay;
+            log::warn!("couldn't re-attach the desktop clock yet ({error}); retrying in {delay:?}");
+            state.lost = Some(format!("reconnecting to the desktop ({error})"));
+            state.retry_delay = (delay * 2).min(MAX_RETRY);
+            shell.schedule_reattach(delay);
+        }
+    }
+}
 
-    let mut runtime = runtime.borrow_mut();
-    let DesktopRuntime {
-        config, settings, ..
-    } = &mut *runtime;
-    config.flush(settings);
-    outcome
+/// "Move clock…" / "Finish moving".
+fn toggle_reposition(runtime: &RefCell<DesktopRuntime>) {
+    let clock = &mut runtime.borrow_mut().clock;
+    if clock.is_repositioning() {
+        clock.end_reposition();
+    } else {
+        clock.begin_reposition();
+    }
+}
+
+/// Work that must happen outside the clock window's message handling, after
+/// every message: a pending re-attach, and the tray menu's state.
+fn after_message(runtime: &Rc<RefCell<DesktopRuntime>>, shell: &Shell) {
+    if runtime.borrow().reattach_due {
+        reattach(runtime, shell);
+    }
+    shell.set_menu_state(MenuState {
+        desktop_mode: true,
+        repositioning: runtime.borrow().clock.is_repositioning(),
+        ..MenuState::default()
+    });
 }
 
 /// Sleeps in `GetMessageW` until something happens; handles tray commands
@@ -231,7 +303,8 @@ fn message_loop(runtime: &Rc<RefCell<DesktopRuntime>>, shell: &Shell) -> Outcome
         for command in shell.take_commands() {
             match command {
                 ShellCommand::Quit => return Outcome::Quit,
-                ShellCommand::Reposition => runtime.borrow_mut().clock.begin_reposition(),
+                ShellCommand::Reposition => toggle_reposition(runtime),
+                ShellCommand::ReattachDesktop => reattach(runtime, shell),
                 ShellCommand::OpenSettings => match open_settings(runtime, shell, &mut ui_state) {
                     SettingsClosed::Normally => {}
                     SettingsClosed::Quit => return Outcome::Quit,
@@ -241,6 +314,7 @@ fn message_loop(runtime: &Rc<RefCell<DesktopRuntime>>, shell: &Shell) -> Outcome
                 ShellCommand::ToggleAlwaysOnTop | ShellCommand::ToggleClickThrough => {}
             }
         }
+        after_message(runtime, shell);
     }
 }
 
@@ -308,7 +382,7 @@ fn open_settings(
 /// The settings window in desktop mode: the whole eframe app, alive only
 /// while Settings is open. Edits apply to the desktop clock immediately.
 struct SettingsApp<'a> {
-    runtime: &'a RefCell<DesktopRuntime>,
+    runtime: &'a Rc<RefCell<DesktopRuntime>>,
     shell: &'a Shell,
     ui_state: &'a mut SettingsUiState,
     fonts: FontManager,
@@ -326,10 +400,12 @@ impl eframe::App for SettingsApp<'_> {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 ShellCommand::OpenSettings => ctx.send_viewport_cmd(egui::ViewportCommand::Focus),
-                ShellCommand::Reposition => self.runtime.borrow_mut().clock.begin_reposition(),
+                ShellCommand::Reposition => toggle_reposition(self.runtime),
+                ShellCommand::ReattachDesktop => reattach(self.runtime, self.shell),
                 ShellCommand::ToggleAlwaysOnTop | ShellCommand::ToggleClickThrough => {}
             }
         }
+        after_message(self.runtime, self.shell);
 
         let monitors: Vec<(String, String)> = platform::monitors()
             .into_iter()
@@ -346,6 +422,7 @@ impl eframe::App for SettingsApp<'_> {
                 config,
                 notes,
                 layout,
+                lost,
                 ..
             } = &mut *runtime;
             let info = SettingsInfo {
@@ -363,7 +440,7 @@ impl eframe::App for SettingsApp<'_> {
                 desktop: DesktopInfo {
                     active: true,
                     layout: Some(layout),
-                    unavailable: None,
+                    unavailable: lost.as_deref(),
                     monitors: &monitors,
                 },
             };

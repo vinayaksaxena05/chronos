@@ -30,8 +30,11 @@ pub enum ShellCommand {
     OpenSettings,
     ToggleAlwaysOnTop,
     ToggleClickThrough,
-    /// Desktop mode: let the user drag the clock to a new place.
+    /// Desktop mode: start or finish dragging the clock to a new place.
     Reposition,
+    /// Desktop mode: the desktop may have been recreated (Explorer restarted)
+    /// or a scheduled retry is due; re-attach the clock if it was lost.
+    ReattachDesktop,
     /// The tray menu's Quit, or Windows asking the app to close (e.g.
     /// `taskkill` without `/F`).
     Quit,
@@ -43,6 +46,8 @@ pub struct MenuState {
     /// Desktop mode: the clock is part of the desktop, so the window-mode
     /// items (always on top, click-through) don't apply and are hidden.
     pub desktop_mode: bool,
+    /// Desktop mode: the clock is being moved ("Finish moving" in the menu).
+    pub repositioning: bool,
     pub always_on_top: bool,
     pub click_through: bool,
     /// Shown next to the click-through item, e.g. `Ctrl+Alt+C`.

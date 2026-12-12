@@ -152,7 +152,7 @@ mod probe {
             let has_defview = children_of(*hwnd)
                 .iter()
                 .any(|child| class_of(*child) == "SHELLDLL_DefView");
-            if class == "Progman" || class == "WorkerW" || has_defview {
+            if class == "Progman" || class == "WorkerW" || class == "Shell_TrayWnd" || has_defview {
                 println!("[z {z:>3}/{}] {}", all.len(), describe(*hwnd));
                 for child in children_of(*hwnd) {
                     let child_class = class_of(child);

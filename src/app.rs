@@ -344,7 +344,7 @@ impl<'a> ChronosApp<'a> {
                     behaviour.click_through = !behaviour.click_through;
                     self.config.mark_changed(Instant::now());
                 }
-                ShellCommand::Reposition => {}
+                ShellCommand::Reposition | ShellCommand::ReattachDesktop => {}
                 ShellCommand::Quit => {
                     ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
                 }
@@ -378,6 +378,7 @@ impl<'a> ChronosApp<'a> {
                 self.hotkey.error.is_none() && !behaviour.click_through_hotkey.is_empty();
             shell.set_menu_state(MenuState {
                 desktop_mode: false,
+                repositioning: false,
                 always_on_top: behaviour.always_on_top,
                 click_through: self.window.click_through_active(),
                 click_through_hotkey: hotkey_works.then(|| behaviour.click_through_hotkey.clone()),

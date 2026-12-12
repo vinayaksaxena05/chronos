@@ -14,7 +14,8 @@ pub struct DesktopInfo<'a> {
     pub active: bool,
     /// Which desktop layout hosts it, when active.
     pub layout: Option<&'a str>,
-    /// Why desktop mode couldn't be used, when it's on but not active.
+    /// Why desktop mode couldn't be used (when it's on but not active), or
+    /// why the desktop clock is temporarily missing (when active).
     pub unavailable: Option<&'a str>,
     /// Connected monitors as (device name, description), primary first.
     pub monitors: &'a [(String, String)],
@@ -48,6 +49,14 @@ pub fn desktop_section(
             ui.label("The clock is part of the desktop: applications always cover it, and desktop icons stay clickable.");
             if let Some(layout) = info.layout {
                 ui.weak(format!("Desktop host: {layout}"));
+            }
+            if let Some(problem) = info.unavailable {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!(
+                        "The clock is off the desktop for now: {problem}. It comes back by itself."
+                    ),
+                );
             }
             ui.add_space(10.0);
             if placement(ui, desktop, info.monitors) {

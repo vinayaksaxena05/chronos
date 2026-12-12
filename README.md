@@ -9,7 +9,7 @@ A lightweight, customizable desktop clock for Windows 10 and 11, written in Rust
 > it, and it never takes a click. Settings open from the tray icon. Window mode, the
 > Phase 5 floating window, remains available and is used, visibly, if the desktop can't
 > host the clock. It docks to any of nine positions on any monitor, or wherever you drag
-> it. Explorer-restart recovery (5E) is still to come. Settings are saved to `%APPDATA%\Chronos\config.toml`.
+> it, and comes back by itself when Explorer restarts. Settings are saved to `%APPDATA%\Chronos\config.toml`.
 
 ## Goals
 
@@ -127,14 +127,15 @@ Chronos has two modes, switched in **Settings → Desktop**.
 | Quit | Tray icon → right-click → Quit Chronos |
 | Switch to window mode | Settings → Desktop → untick **Show the clock on the desktop** |
 | Dock it somewhere else | Settings → Desktop → pick a monitor and a position, and set the margins |
-| Drag it anywhere | Tray icon → right-click → **Move clock…** (or Settings → Desktop → **Move clock…**), drag the tinted handle, then double-click it or press Esc |
+| Drag it anywhere | Tray icon → right-click → **Move clock…** (or Settings → Desktop → **Move clock…**), drag the tinted handle, then double-click it, press Esc, or choose **Finish moving** in the tray menu. Left alone, it closes after 2 minutes |
 
 The clock itself never takes a click: desktop icons and the desktop get every click.
 Moving it goes through a temporary handle that appears only while you move it. Dropped
 near one of the nine positions (with snapping on), it docks there; elsewhere it keeps
 that spot, relative to its monitor. It follows the taskbar, resolution and scaling
 changes, and returns to its monitor when that is plugged back in (the primary is used
-meanwhile).
+meanwhile). If Explorer restarts (or crashes), the clock and the tray icon come back as soon
+as the new desktop is ready; meanwhile Settings → Desktop says it's reconnecting.
 
 **Window mode** (the Phase 5 floating window):
 
@@ -376,8 +377,6 @@ compare it against wgpu (DirectX 12) on the same machine.
 
 ## Known issues
 
-- **Desktop mode doesn't yet recover from an Explorer restart** (Phase 5E). The clock
-  disappears with the old desktop, and a note in Settings says to restart Chronos.
 - **The Settings window can lag a drag.** After moving the clock with the handle, an
   open Settings window shows the new position once the mouse passes over it.
 - **Settings memory stays partly loaded.** After Settings has been opened once, the
@@ -423,8 +422,9 @@ compare it against wgpu (DirectX 12) on the same machine.
      - 5A research ✅ (`examples/desktop_probe.rs`)
      - 5B desktop-layer integration ✅
      - 5D docking, monitors, margins and reposition mode ✅
-     - 5E input modes and Explorer-restart recovery, 5F validation matrix (including
-       5C's transparency checks over different wallpapers)
+     - 5E Explorer-restart recovery and reposition-handle behaviour ✅
+     - 5F validation matrix (including 5C's transparency checks over different
+       wallpapers)
 6. Optimization: CPU and memory profiling, sleep/resume, long-running stability
 7. Packaging: icon, standalone executable, install documentation
 
