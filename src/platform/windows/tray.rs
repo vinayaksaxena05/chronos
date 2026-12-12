@@ -53,6 +53,7 @@ const MENU_SETTINGS: usize = 1;
 const MENU_ALWAYS_ON_TOP: usize = 2;
 const MENU_CLICK_THROUGH: usize = 3;
 const MENU_QUIT: usize = 4;
+const MENU_REPOSITION: usize = 5;
 
 /// State shared with the window procedure, which reaches it through the
 /// window's `GWLP_USERDATA`. Only touched on the UI thread; cells keep every
@@ -288,7 +289,10 @@ fn show_menu(hwnd: HWND, shared: &Shared) -> Option<ShellCommand> {
         let mut built = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings…"));
         // In desktop mode the clock is part of the desktop: it's never on top
         // and never takes clicks, so those window-mode items don't apply.
-        if !state.desktop_mode {
+        if state.desktop_mode {
+            built = built
+                .and_then(|()| AppendMenuW(menu, MF_STRING, MENU_REPOSITION, w!("Move clock…")));
+        } else {
             built = built
                 .and_then(|()| AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()))
                 .and_then(|()| {
@@ -338,6 +342,7 @@ fn show_menu(hwnd: HWND, shared: &Shared) -> Option<ShellCommand> {
             MENU_ALWAYS_ON_TOP => Some(ShellCommand::ToggleAlwaysOnTop),
             MENU_CLICK_THROUGH => Some(ShellCommand::ToggleClickThrough),
             MENU_QUIT => Some(ShellCommand::Quit),
+            MENU_REPOSITION => Some(ShellCommand::Reposition),
             _ => None,
         }
     }

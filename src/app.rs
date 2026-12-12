@@ -19,7 +19,7 @@ use crate::renderer::font_manager::FontManager;
 use crate::state::AppState;
 use crate::ui;
 use crate::ui::behaviour_panel::BehaviourInfo;
-use crate::ui::desktop_panel::DesktopInfo;
+use crate::ui::desktop_panel::{DesktopAction, DesktopInfo};
 use crate::ui::settings_window::{ConfigInfo, SettingsInfo};
 
 pub const APP_NAME: &str = "Chronos";
@@ -259,6 +259,7 @@ impl<'a> ChronosApp<'a> {
                 active: false,
                 layout: None,
                 unavailable: self.desktop_unavailable.as_deref(),
+                monitors: &[],
             },
         };
         let event = ui::settings_window::show(
@@ -275,7 +276,9 @@ impl<'a> ChronosApp<'a> {
         // Switching on desktop mode (or retrying it) ends window mode; the
         // settings are saved on exit and desktop mode starts from them.
         let desktop_now_on = self.state.settings.desktop.desktop_mode;
-        if (desktop_now_on && !desktop_was_on) || (desktop_now_on && event.content.retry_desktop) {
+        if (desktop_now_on && !desktop_was_on)
+            || (desktop_now_on && event.content.desktop == Some(DesktopAction::Retry))
+        {
             self.switch_mode.set(true);
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
         }
@@ -341,6 +344,7 @@ impl<'a> ChronosApp<'a> {
                     behaviour.click_through = !behaviour.click_through;
                     self.config.mark_changed(Instant::now());
                 }
+                ShellCommand::Reposition => {}
                 ShellCommand::Quit => {
                     ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
                 }

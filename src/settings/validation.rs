@@ -21,6 +21,8 @@ pub const WINDOW_HEIGHT_RANGE: RangeInclusive<f32> = 60.0..=8192.0;
 /// Window positions further than this from the origin can't be on any real
 /// desktop; they come from a damaged or hand-edited file.
 pub const WINDOW_POSITION_LIMIT: f32 = 100_000.0;
+/// Gap between a docked desktop clock and the work area's edges.
+pub const DOCK_MARGIN_RANGE: RangeInclusive<f32> = 0.0..=400.0;
 /// Longer than any real font family name; guards against garbage input.
 const MAX_FONT_NAME_LEN: usize = 128;
 
@@ -117,6 +119,45 @@ impl Settings {
         check_position(&mut l.window_y, "layout.window_y", &mut issues);
 
         repair_hotkey(&mut self.behaviour, &mut issues);
+
+        let d = &mut self.desktop;
+        let dd = &defaults.desktop;
+        clamp_f32(
+            &mut d.margin_x,
+            DOCK_MARGIN_RANGE,
+            dd.margin_x,
+            "desktop.margin_x",
+            &mut issues,
+        );
+        clamp_f32(
+            &mut d.margin_y,
+            DOCK_MARGIN_RANGE,
+            dd.margin_y,
+            "desktop.margin_y",
+            &mut issues,
+        );
+        let custom_range = -WINDOW_POSITION_LIMIT..=WINDOW_POSITION_LIMIT;
+        clamp_f32(
+            &mut d.custom_x,
+            custom_range.clone(),
+            0.0,
+            "desktop.custom_x",
+            &mut issues,
+        );
+        clamp_f32(
+            &mut d.custom_y,
+            custom_range,
+            0.0,
+            "desktop.custom_y",
+            &mut issues,
+        );
+        // An empty name can only mean "no particular monitor".
+        if d.monitor
+            .as_deref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            d.monitor = None;
+        }
 
         issues
     }

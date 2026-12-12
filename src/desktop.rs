@@ -13,25 +13,28 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use chronos::clock::{self, ClockData, ClockEngine};
-use chronos::settings::{ConfigStore, Rgb, SAVE_DELAY, Settings};
+use chronos::settings::{
+    self as config, Area, ConfigStore, DesktopSettings, DockPosition, Rgb, SAVE_DELAY, Settings,
+};
 use chronos::utils::icon::clock_icon_rgba;
 use eframe::egui;
 
 use crate::app::Startup;
 use crate::platform::{
-    self, DesktopClock, DesktopEvent, DesktopScene, MenuState, PixelRect, Shell, ShellCommand,
-    StartupState, TextStyle,
+    self, DesktopClock, DesktopEvent, DesktopScene, MenuState, Monitor, PixelRect, Shell,
+    ShellCommand, StartupState, TextStyle,
 };
 use crate::renderer::font_manager::FontManager;
 use crate::ui::behaviour_panel::BehaviourInfo;
-use crate::ui::desktop_panel::DesktopInfo;
+use crate::ui::desktop_panel::{DesktopAction, DesktopInfo};
 use crate::ui::settings_window::{
     self, ConfigInfo, SETTINGS_MIN_SIZE, SETTINGS_SIZE, SettingsInfo, SettingsUiState,
 };
 
-/// Gap from the work area's edges for the default (top-right) position,
-/// in points. Phase 5D replaces this with configurable docking.
-const DEFAULT_MARGIN: f32 = 32.0;
+/// How close (in logical pixels) a dropped clock must be to a dock position
+/// to snap to it.
+const SNAP_DISTANCE: f32 = 40.0;
+
 /// How a run of one mode ended.
 #[derive(Debug)]
 pub enum Outcome {
@@ -69,9 +72,13 @@ impl DesktopRuntime {
             log::warn!("{note}");
             self.notes.push(note);
         }
+        // Monitors, scaling and the taskbar can change at any time, and a desktop
+        // child window isn't told; re-placing every tick costs microseconds.
+        let moved = !self.clock.is_repositioning()
+            && clock_bounds(&self.settings).is_some_and(|bounds| self.clock.set_bounds(bounds));
         let now = clock::local_now();
         let changed = self.engine.update(now, &mut self.data);
-        if changed || force {
+        if changed || force || moved {
             self.draw();
         }
         self.clock.schedule_tick(self.engine.next_update_in(now));
@@ -91,11 +98,35 @@ impl DesktopRuntime {
         }
         self.engine
             .set_options(self.settings.clock.format_options());
-        self.clock.set_bounds(clock_bounds(&self.settings));
+        if let Some(bounds) = clock_bounds(&self.settings) {
+            self.clock.set_bounds(bounds);
+        }
         self.tick(true);
 
         self.config.mark_changed(Instant::now());
         self.clock.schedule_save(SAVE_DELAY);
+    }
+
+    /// The reposition handle is being dragged: the clock follows it.
+    fn dragged(&mut self, x: i32, y: i32) {
+        let bounds = PixelRect {
+            x,
+            y,
+            ..self.clock.bounds()
+        };
+        self.clock.set_bounds(bounds);
+    }
+
+    /// The handle was let go: dock (or remember the custom spot) on the
+    /// monitor it was dropped on, and save.
+    fn dropped(&mut self) {
+        let bounds = self.clock.bounds();
+        let centre = (bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+        let monitors = platform::monitors();
+        if let Some(monitor) = monitor_at(&monitors, centre) {
+            dock_after_drop(&mut self.settings.desktop, bounds, monitor);
+        }
+        self.apply_settings();
     }
 
     fn save_due(&mut self) {
@@ -126,7 +157,10 @@ pub fn run(startup: Startup) -> Outcome {
         ..MenuState::default()
     });
 
-    let clock = match DesktopClock::create(clock_bounds(&startup.settings)) {
+    let Some(bounds) = clock_bounds(&startup.settings) else {
+        return Outcome::Fallback("Windows reported no monitors".to_owned());
+    };
+    let clock = match DesktopClock::create(bounds) {
         Ok(clock) => clock,
         Err(error) => return Outcome::Fallback(error.to_string()),
     };
@@ -155,6 +189,9 @@ pub fn run(startup: Startup) -> Outcome {
         match event {
             DesktopEvent::Tick => runtime.tick(false),
             DesktopEvent::SaveDue => runtime.save_due(),
+            DesktopEvent::Moved { x, y } => runtime.dragged(x, y),
+            DesktopEvent::Dropped => runtime.dropped(),
+            DesktopEvent::RepositionDone => runtime.clock.end_reposition(),
         }
         true
     });
@@ -194,6 +231,7 @@ fn message_loop(runtime: &Rc<RefCell<DesktopRuntime>>, shell: &Shell) -> Outcome
         for command in shell.take_commands() {
             match command {
                 ShellCommand::Quit => return Outcome::Quit,
+                ShellCommand::Reposition => runtime.borrow_mut().clock.begin_reposition(),
                 ShellCommand::OpenSettings => match open_settings(runtime, shell, &mut ui_state) {
                     SettingsClosed::Normally => {}
                     SettingsClosed::Quit => return Outcome::Quit,
@@ -288,10 +326,18 @@ impl eframe::App for SettingsApp<'_> {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 ShellCommand::OpenSettings => ctx.send_viewport_cmd(egui::ViewportCommand::Focus),
+                ShellCommand::Reposition => self.runtime.borrow_mut().clock.begin_reposition(),
                 ShellCommand::ToggleAlwaysOnTop | ShellCommand::ToggleClickThrough => {}
             }
         }
 
+        let monitors: Vec<(String, String)> = platform::monitors()
+            .into_iter()
+            .map(|monitor| {
+                let label = monitor_label(&monitor);
+                (monitor.name, label)
+            })
+            .collect();
         let mut runtime = self.runtime.borrow_mut();
         let before = runtime.settings.clone();
         let event = {
@@ -318,6 +364,7 @@ impl eframe::App for SettingsApp<'_> {
                     active: true,
                     layout: Some(layout),
                     unavailable: None,
+                    monitors: &monitors,
                 },
             };
             let mut event = Default::default();
@@ -337,6 +384,9 @@ impl eframe::App for SettingsApp<'_> {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             runtime.apply_settings();
+        }
+        if event.desktop == Some(DesktopAction::Reposition) {
+            runtime.clock.begin_reposition();
         }
         if let Some(enabled) = event.set_launch_at_startup {
             self.startup_state = Some(
@@ -388,28 +438,96 @@ fn rgba(colour: Rgb, opacity: f32) -> [f32; 4] {
     ]
 }
 
-/// Where the desktop clock goes, in screen pixels: its saved position if it
-/// has one, otherwise the top-right of the primary monitor's work area.
-/// Interim placement until Phase 5D's docking and monitor selection.
-fn clock_bounds(settings: &Settings) -> PixelRect {
-    let (work, dpi) = platform::primary_work_area();
-    let scale = dpi / 96.0;
-    let layout = &settings.layout;
-    let width = (layout.window_width * scale).round() as i32;
-    let height = (layout.window_height * scale).round() as i32;
-    let margin = (DEFAULT_MARGIN * scale).round() as i32;
+/// Where the desktop clock goes, in screen pixels: its dock position on its
+/// monitor, or on the primary monitor if none is chosen or the chosen one
+/// isn't connected. `None` only if Windows reports no monitor at all.
+fn clock_bounds(settings: &Settings) -> Option<PixelRect> {
+    let monitors = platform::monitors();
+    let wanted = settings.desktop.monitor.as_deref();
+    let monitor = monitors
+        .iter()
+        .find(|monitor| Some(monitor.name.as_str()) == wanted)
+        .or(monitors.first())?;
+    Some(place(settings, monitor))
+}
 
-    let saved = layout
-        .window_x
-        .zip(layout.window_y)
-        .filter(|_| settings.behaviour.remember_position)
-        .map(|(x, y)| ((x * scale).round() as i32, (y * scale).round() as i32));
-    let (x, y) = saved.unwrap_or((work.x + work.width - width - margin, work.y + margin));
+/// The clock's bounds on `monitor`: sizes, margins and custom offsets are in
+/// logical pixels, scaled by the monitor's DPI.
+fn place(settings: &Settings, monitor: &Monitor) -> PixelRect {
+    let scale = monitor.dpi / 96.0;
+    let desktop = &settings.desktop;
+    let size = (
+        settings.layout.window_width * scale,
+        settings.layout.window_height * scale,
+    );
+    let (x, y) = config::dock_origin(
+        desktop.dock_position,
+        area(monitor.work),
+        size,
+        (desktop.margin_x * scale, desktop.margin_y * scale),
+        (desktop.custom_x * scale, desktop.custom_y * scale),
+    );
     PixelRect {
-        x,
-        y,
-        width,
-        height,
+        x: x.round() as i32,
+        y: y.round() as i32,
+        width: size.0.round() as i32,
+        height: size.1.round() as i32,
+    }
+}
+
+/// Records where a dragged clock was dropped: the monitor, then the nearest
+/// dock position if it's close enough (and snapping is on), otherwise a
+/// custom position relative to that monitor's work area.
+fn dock_after_drop(desktop: &mut DesktopSettings, bounds: PixelRect, monitor: &Monitor) {
+    let scale = monitor.dpi / 96.0;
+    let work = area(monitor.work);
+    let origin = (bounds.x as f32, bounds.y as f32);
+    let size = (bounds.width as f32, bounds.height as f32);
+    let margin = (desktop.margin_x * scale, desktop.margin_y * scale);
+
+    desktop.monitor = (!monitor.primary).then(|| monitor.name.clone());
+    let snapped = if desktop.snap_to_edges {
+        config::snap(origin, work, size, margin, SNAP_DISTANCE * scale)
+    } else {
+        None
+    };
+    match snapped {
+        Some(anchor) => desktop.dock_position = anchor,
+        None => {
+            desktop.dock_position = DockPosition::Custom;
+            desktop.custom_x = ((origin.0 - work.x) / scale).round();
+            desktop.custom_y = ((origin.1 - work.y) / scale).round();
+        }
+    }
+}
+
+/// The monitor whose work area is nearest `point` (containing it, usually).
+fn monitor_at(monitors: &[Monitor], (x, y): (i32, i32)) -> Option<&Monitor> {
+    monitors.iter().min_by_key(|monitor| {
+        let w = monitor.work;
+        let dx = i64::from((w.x - x).max(x - (w.x + w.width)).max(0));
+        let dy = i64::from((w.y - y).max(y - (w.y + w.height)).max(0));
+        dx * dx + dy * dy
+    })
+}
+
+/// "Display 2 · 1280 × 1024 · 100%" (work area size and scaling).
+fn monitor_label(monitor: &Monitor) -> String {
+    let number = monitor.name.trim_start_matches(r"\\.\DISPLAY");
+    format!(
+        "Display {number} · {} × {} · {:.0}%",
+        monitor.work.width,
+        monitor.work.height,
+        monitor.dpi / 96.0 * 100.0
+    )
+}
+
+fn area(rect: PixelRect) -> Area {
+    Area {
+        x: rect.x as f32,
+        y: rect.y as f32,
+        width: rect.width as f32,
+        height: rect.height as f32,
     }
 }
 
@@ -442,6 +560,97 @@ mod tests {
             Some("Friday, 11 December 2026")
         );
         assert_eq!(scene.date.as_ref().map(|d| d.rgba[3]), Some(0.75));
+    }
+
+    /// A 1920×1080 primary at 150% with a bottom taskbar, and a 100% monitor
+    /// to its left.
+    fn monitors() -> [Monitor; 2] {
+        [
+            Monitor {
+                name: r"\\.\DISPLAY1".to_owned(),
+                work: PixelRect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1032,
+                },
+                dpi: 144.0,
+                primary: true,
+            },
+            Monitor {
+                name: r"\\.\DISPLAY2".to_owned(),
+                work: PixelRect {
+                    x: -1280,
+                    y: 0,
+                    width: 1280,
+                    height: 1024,
+                },
+                dpi: 96.0,
+                primary: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn default_placement_is_top_right_scaled_by_dpi() {
+        let [primary, _] = monitors();
+        let settings = Settings::default();
+        let bounds = place(&settings, &primary);
+        let width = (settings.layout.window_width * 1.5).round() as i32;
+        assert_eq!(bounds.width, width);
+        assert_eq!(bounds.x, 1920 - 48 - width);
+        assert_eq!(bounds.y, 48);
+    }
+
+    #[test]
+    fn dropping_near_a_corner_snaps_and_far_away_is_custom() {
+        let [primary, left] = monitors();
+        let mut desktop = DesktopSettings::default();
+        let size = place(&Settings::default(), &left);
+
+        // Near the second monitor's bottom-left corner (margins 32).
+        let near = PixelRect {
+            x: -1280 + 40,
+            y: 1024 - 32 - size.height - 10,
+            ..size
+        };
+        dock_after_drop(&mut desktop, near, &left);
+        assert_eq!(desktop.dock_position, DockPosition::BottomLeft);
+        assert_eq!(desktop.monitor.as_deref(), Some(r"\\.\DISPLAY2"));
+
+        // Mid-screen on the primary: custom, in logical pixels, monitor reset.
+        let far = PixelRect {
+            x: 600,
+            y: 450,
+            ..size
+        };
+        dock_after_drop(&mut desktop, far, &primary);
+        assert_eq!(desktop.dock_position, DockPosition::Custom);
+        assert_eq!((desktop.custom_x, desktop.custom_y), (400.0, 300.0));
+        assert_eq!(desktop.monitor, None);
+        // And it's placed back exactly there.
+        let settings = Settings {
+            desktop,
+            ..Settings::default()
+        };
+        assert_eq!(
+            (place(&settings, &primary).x, place(&settings, &primary).y),
+            (600, 450)
+        );
+    }
+
+    #[test]
+    fn drop_point_picks_the_nearest_monitor() {
+        let monitors = monitors();
+        assert_eq!(
+            monitor_at(&monitors, (-10, 500)).map(|m| m.primary),
+            Some(false)
+        );
+        assert_eq!(
+            monitor_at(&monitors, (900, 1060)).map(|m| m.primary),
+            Some(true)
+        );
+        assert!(monitor_at(&[], (0, 0)).is_none());
     }
 
     #[test]

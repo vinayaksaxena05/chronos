@@ -8,8 +8,8 @@ A lightweight, customizable desktop clock for Windows 10 and 11, written in Rust
 > under the desktop icons, with a fully transparent background. Every application covers
 > it, and it never takes a click. Settings open from the tray icon. Window mode, the
 > Phase 5 floating window, remains available and is used, visibly, if the desktop can't
-> host the clock. Docking positions and monitors (5D) and Explorer-restart recovery (5E)
-> are still to come. Settings are saved to `%APPDATA%\Chronos\config.toml`.
+> host the clock. It docks to any of nine positions on any monitor, or wherever you drag
+> it. Explorer-restart recovery (5E) is still to come. Settings are saved to `%APPDATA%\Chronos\config.toml`.
 
 ## Goals
 
@@ -84,6 +84,16 @@ click_through = false          # only turns on while the tray icon exists
 remember_position = true
 fixed_size = false
 click_through_hotkey = "Ctrl+Alt+C"   # needs Ctrl, Alt or Win; "" for none
+
+[desktop]
+desktop_mode = true
+dock_position = "top-right"    # top-left, top-center, … bottom-right, center, custom
+monitor = "\\\\.\\DISPLAY2"      # omitted = the primary monitor
+margin_x = 32.0                # 0–400, logical pixels from the work area's edges
+margin_y = 32.0
+custom_x = 0.0                 # for "custom": offset from the monitor's work area
+custom_y = 0.0
+snap_to_edges = true
 ```
 
 Starting with Windows isn't stored here. It lives in the registry (see below).
@@ -116,10 +126,15 @@ Chronos has two modes, switched in **Settings → Desktop**.
 | Open settings | Click the Chronos tray icon (it may be under the taskbar's **^**) |
 | Quit | Tray icon → right-click → Quit Chronos |
 | Switch to window mode | Settings → Desktop → untick **Show the clock on the desktop** |
+| Dock it somewhere else | Settings → Desktop → pick a monitor and a position, and set the margins |
+| Drag it anywhere | Tray icon → right-click → **Move clock…** (or Settings → Desktop → **Move clock…**), drag the tinted handle, then double-click it or press Esc |
 
-The clock can't be clicked or dragged in this mode: desktop icons and the desktop itself
-get every click. Its position currently comes from the saved window position, or the top
-right of the main screen. Docking positions and monitor choice arrive in Phase 5D.
+The clock itself never takes a click: desktop icons and the desktop get every click.
+Moving it goes through a temporary handle that appears only while you move it. Dropped
+near one of the nine positions (with snapping on), it docks there; elsewhere it keeps
+that spot, relative to its monitor. It follows the taskbar, resolution and scaling
+changes, and returns to its monitor when that is plugged back in (the primary is used
+meanwhile).
 
 **Window mode** (the Phase 5 floating window):
 
@@ -180,7 +195,7 @@ How the two modes run (see [docs/desktop-integration.md](docs/desktop-integratio
 | `state.rs` | Centralized `AppState` (settings, clock data, UI flags) | Phase 1 |
 | `clock/` | `engine.rs` reads the system clock, decides what changed and when to update next. `formatter.rs` formats time and date. `data.rs` holds the display-ready `ClockData` | Phase 2 |
 | `renderer/` | `clock_view.rs` draws `ClockData`, aligned and shrunk to fit. `font_manager.rs` loads the chosen system fonts. `appearance.rs` turns colours and opacity into egui colours. Nothing here reads the clock | Phase 2–3 |
-| `settings/` | `model.rs` holds the typed `Settings` (enums for fixed choices, `Rgb` colours). `defaults.rs` and `validation.rs` hold the defaults and range limits, with repairs. `manager.rs` loads and saves `config.toml`, and its `ConfigStore` debounces saves | Phase 3–4 |
+| `settings/` | `model.rs` holds the typed `Settings` (enums for fixed choices, `Rgb` colours). `docking.rs` places the desktop clock on a monitor and snaps a dragged one (pure geometry, unit-tested). `defaults.rs` and `validation.rs` hold the defaults and range limits, with repairs. `manager.rs` loads and saves `config.toml`, and its `ConfigStore` debounces saves | Phase 3–5D |
 | `behaviour.rs` | Applies the Behaviour settings through egui viewport commands (sending only what changed), keeps size and position in sync with the settings, moves windows back on-screen, and handles dragging and edge resizing for the borderless window | Phase 5 |
 | `ui/` | Settings window, a separate OS window created only while open. `settings_window.rs` has the tabs, General and About. `appearance_panel.rs` has Typography, Appearance and Layout. `behaviour_panel.rs` has Behaviour | Phase 1–5 |
 | `platform/` | Platform-neutral interface (`ShellCommand`, `StartupState`, `DesktopScene`, `open_folder`). `windows/` holds all the `unsafe` Win32 code: `desktop_host.rs` (finds the desktop layer), `desktop_window.rs` (the desktop clock window and its timers), `transparency.rs` (DirectComposition surface, Direct2D/DirectWrite text), `tray.rs` (tray icon, menu, hotkey), `startup.rs` (Run registry key), `window.rs` (monitor check, `WM_CLOSE` forwarding) | Phase 4–5B |
@@ -363,10 +378,8 @@ compare it against wgpu (DirectX 12) on the same machine.
 
 - **Desktop mode doesn't yet recover from an Explorer restart** (Phase 5E). The clock
   disappears with the old desktop, and a note in Settings says to restart Chronos.
-- **Desktop mode's position is interim.** It reuses window mode's saved position, or
-  falls back to the top right of the main screen. It can't be moved on the desktop itself
-  yet; docking anchors, margins, monitors and reposition mode come in Phase 5D. A position
-  saved by window mode can put the desktop clock under the icon column.
+- **The Settings window can lag a drag.** After moving the clock with the handle, an
+  open Settings window shows the new position once the mouse passes over it.
 - **Settings memory stays partly loaded.** After Settings has been opened once, the
   process keeps eframe's event loop and the OpenGL driver loaded: about 85–90 MB instead
   of about 63 MB. To be addressed in Phase 6.
@@ -409,8 +422,9 @@ compare it against wgpu (DirectX 12) on the same machine.
      background. Design and research: [docs/desktop-integration.md](docs/desktop-integration.md).
      - 5A research ✅ (`examples/desktop_probe.rs`)
      - 5B desktop-layer integration ✅
-     - 5C full transparency polish, 5D docking and monitors, 5E input modes and
-       recovery, 5F validation matrix
+     - 5D docking, monitors, margins and reposition mode ✅
+     - 5E input modes and Explorer-restart recovery, 5F validation matrix (including
+       5C's transparency checks over different wallpapers)
 6. Optimization: CPU and memory profiling, sleep/resume, long-running stability
 7. Packaging: icon, standalone executable, install documentation
 

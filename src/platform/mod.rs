@@ -20,8 +20,8 @@ mod windows;
 
 #[cfg(windows)]
 pub use self::windows::{
-    DesktopClock, PixelRect, Shell, guard_hidden_window_against_close, init_dpi_awareness,
-    primary_work_area, set_launch_at_startup, startup_state, window_is_reachable,
+    DesktopClock, Monitor, PixelRect, Shell, guard_hidden_window_against_close, init_dpi_awareness,
+    monitors, set_launch_at_startup, startup_state, window_is_reachable,
 };
 
 /// A request from the tray icon, its menu, the global hotkey or Windows.
@@ -30,6 +30,8 @@ pub enum ShellCommand {
     OpenSettings,
     ToggleAlwaysOnTop,
     ToggleClickThrough,
+    /// Desktop mode: let the user drag the clock to a new place.
+    Reposition,
     /// The tray menu's Quit, or Windows asking the app to close (e.g.
     /// `taskkill` without `/F`).
     Quit,
@@ -54,6 +56,14 @@ pub enum DesktopEvent {
     Tick,
     /// The scheduled settings save is due.
     SaveDue,
+    /// While repositioning: the handle is being dragged; its top-left is
+    /// now at this screen position.
+    Moved { x: i32, y: i32 },
+    /// While repositioning: the user let go of the handle.
+    Dropped,
+    /// The user finished repositioning (double-click, right-click, Enter or
+    /// Esc on the handle).
+    RepositionDone,
 }
 
 /// One line of desktop clock text.

@@ -4,15 +4,25 @@
 use crate::clock::DateFormat;
 
 use super::model::{
-    AppearanceSettings, BehaviourSettings, ClockSettings, DesktopSettings, HorizontalAlign,
-    LayoutSettings, Rgb, TypographySettings, VerticalAlign,
+    AppearanceSettings, BehaviourSettings, ClockSettings, DesktopSettings, DockPosition,
+    HorizontalAlign, LayoutSettings, Rgb, TypographySettings, VerticalAlign,
 };
 
 impl Default for DesktopSettings {
-    /// Desktop mode by default: Chronos is a desktop widget. It falls back
-    /// to window mode, visibly, only where the desktop can't host it.
+    /// Desktop mode by default: Chronos is a desktop widget, in the top-right
+    /// corner of the primary monitor. It falls back to window mode, visibly,
+    /// only where the desktop can't host it.
     fn default() -> Self {
-        Self { desktop_mode: true }
+        Self {
+            desktop_mode: true,
+            dock_position: DockPosition::TopRight,
+            monitor: None,
+            margin_x: 32.0,
+            margin_y: 32.0,
+            custom_x: 0.0,
+            custom_y: 0.0,
+            snap_to_edges: true,
+        }
     }
 }
 

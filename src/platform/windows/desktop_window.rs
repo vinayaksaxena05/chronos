@@ -13,20 +13,28 @@
 use std::mem::size_of;
 use std::time::Duration;
 
-use ::windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use ::windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use ::windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromPoint, MonitorFromRect,
+    BeginPaint, COLOR_HIGHLIGHT, DEFAULT_GUI_FONT, DT_CENTER, DT_WORDBREAK, DrawTextW, EndPaint,
+    EnumDisplayMonitors, GetMonitorInfoW, GetStockObject, GetSysColorBrush, HDC, HMONITOR,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW,
+    MonitorFromPoint, MonitorFromRect, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT,
 };
 use ::windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use ::windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use ::windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
 use ::windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetParent, GetWindowLongPtrW,
-    IsWindow, KillTimer, RegisterClassExW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_DISABLED,
-    WS_EX_NOACTIVATE, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect, GetParent,
+    GetWindowLongPtrW, GetWindowRect, HTCAPTION, IDC_SIZEALL, IsWindow, KillTimer, LWA_ALPHA,
+    LoadCursorW, MONITORINFOF_PRIMARY, RegisterClassExW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_MOVE, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_NCRBUTTONUP, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_CHILD,
+    WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_VISIBLE,
 };
-use ::windows::core::w;
+use ::windows::core::{BOOL, w};
 
 use super::super::{DesktopEvent, DesktopScene, PlatformError};
 use super::desktop_host::DesktopHost;
@@ -34,6 +42,11 @@ use super::transparency::Compositor;
 
 const TICK_TIMER: usize = 1;
 const SAVE_TIMER: usize = 2;
+/// On the reposition handle: the drag ended / repositioning is finished.
+const DROP_TIMER: usize = 3;
+const DONE_TIMER: usize = 4;
+/// Opacity of the reposition handle, 0–255: the clock shows through it.
+const HANDLE_ALPHA: u8 = 120;
 
 /// Handles an event; returns `false` if it couldn't right now, in which case
 /// the same event is delivered again shortly.
@@ -60,6 +73,8 @@ pub struct DesktopClock {
     /// Leaked `Box<Handler>` reachable from the window procedure; freed in
     /// `Drop` after it's detached from the window.
     handler: *mut Handler,
+    /// The reposition handle, while the user is moving the clock.
+    overlay: Option<HWND>,
 }
 
 impl DesktopClock {
@@ -129,6 +144,7 @@ impl DesktopClock {
                 compositor,
                 bounds,
                 handler,
+                overlay: None,
             })
         }
     }
@@ -157,15 +173,72 @@ impl DesktopClock {
         }
     }
 
+    pub fn bounds(&self) -> PixelRect {
+        self.bounds
+    }
+
     /// Effective DPI of the monitor the clock is on.
     pub fn dpi(&self) -> f32 {
         dpi_at(self.bounds)
     }
 
-    /// Moves or resizes the clock.
-    pub fn set_bounds(&mut self, bounds: PixelRect) {
-        if bounds == self.bounds {
+    /// Shows the reposition handle over the clock: a tinted, draggable,
+    /// temporarily topmost window. Dragging it reports `DesktopEvent::Moved`
+    /// and `Dropped`; double-click, right-click, Enter or Esc report
+    /// `RepositionDone`. The clock itself stays on the desktop layer.
+    pub fn begin_reposition(&mut self) {
+        if let Some(overlay) = self.overlay {
+            // SAFETY: our own window.
+            unsafe {
+                let _ = SetForegroundWindow(overlay);
+            }
             return;
+        }
+        match create_overlay(self.bounds, self.handler) {
+            Ok(overlay) => self.overlay = Some(overlay),
+            Err(error) => log::warn!("couldn't show the reposition handle: {}", error.message()),
+        }
+    }
+
+    /// Removes the reposition handle.
+    pub fn end_reposition(&mut self) {
+        if let Some(overlay) = self.overlay.take() {
+            // SAFETY: detach the shared handler, then destroy our own window.
+            unsafe {
+                SetWindowLongPtrW(overlay, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(overlay);
+            }
+        }
+    }
+
+    pub fn is_repositioning(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    /// Moves or resizes the clock (and the reposition handle, if shown).
+    /// Returns whether anything changed.
+    pub fn set_bounds(&mut self, bounds: PixelRect) -> bool {
+        if let Some(overlay) = self.overlay {
+            let mut current = RECT::default();
+            // SAFETY: our own window; skipped while the user's drag already
+            // put it there, so the drag isn't disturbed.
+            unsafe {
+                let _ = GetWindowRect(overlay, &mut current);
+                if current != rect_of(bounds) {
+                    let _ = SetWindowPos(
+                        overlay,
+                        None,
+                        bounds.x,
+                        bounds.y,
+                        bounds.width,
+                        bounds.height,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                }
+            }
+        }
+        if bounds == self.bounds {
+            return false;
         }
         let (origin_x, origin_y) = self.host.origin();
         // SAFETY: our own window.
@@ -177,13 +250,14 @@ impl DesktopClock {
                 bounds.y - origin_y,
                 bounds.width,
                 bounds.height,
-                SWP_NOACTIVATE | ::windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+                SWP_NOACTIVATE | SWP_NOZORDER,
             )
         };
         if let Err(error) = moved {
             log::warn!("couldn't move the desktop clock: {}", error.message());
         }
         self.bounds = bounds;
+        true
     }
 
     /// Redraws the clock.
@@ -224,6 +298,7 @@ impl Drop for DesktopClock {
     fn drop(&mut self) {
         // SAFETY: detach the handler before freeing it, so the window
         // procedure can't reach freed memory; then destroy the window.
+        self.end_reposition();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TICK_TIMER);
             let _ = KillTimer(Some(self.hwnd), SAVE_TIMER);
@@ -240,43 +315,167 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_TIMER {
-        let event = match wparam.0 {
-            TICK_TIMER => Some(DesktopEvent::Tick),
-            SAVE_TIMER => Some(DesktopEvent::SaveDue),
-            _ => None,
-        };
-        if let Some(event) = event {
-            // SAFETY: timers are one-shot here: stop this one before handling,
-            // the handler re-arms what it needs.
-            unsafe {
-                let _ = KillTimer(Some(hwnd), wparam.0);
-            }
-            // SAFETY: GWLP_USERDATA is 0 or the live handler set in `create`.
-            let handler = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Handler;
-            if let Some(handler) = unsafe { handler.as_mut() }
-                && !handler(event)
-            {
-                // SAFETY: re-arms our own timer.
-                unsafe {
-                    SetTimer(Some(hwnd), wparam.0, RETRY_MS, None);
-                }
-            }
-            return LRESULT(0);
-        }
+    if msg == WM_TIMER && on_timer(hwnd, wparam.0) {
+        return LRESULT(0);
     }
     // SAFETY: default handling for everything else.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-/// Effective DPI of the monitor containing most of `bounds`.
-fn dpi_at(bounds: PixelRect) -> f32 {
-    let rect = RECT {
+/// Turns one of our one-shot timers into its event. Returns false for timers
+/// that aren't ours.
+fn on_timer(hwnd: HWND, id: usize) -> bool {
+    let event = match id {
+        TICK_TIMER => DesktopEvent::Tick,
+        SAVE_TIMER => DesktopEvent::SaveDue,
+        DROP_TIMER => DesktopEvent::Dropped,
+        DONE_TIMER => DesktopEvent::RepositionDone,
+        _ => return false,
+    };
+    // SAFETY: timers are one-shot here: stop this one before handling, the
+    // handler re-arms what it needs. If it was busy, retry shortly.
+    unsafe {
+        let _ = KillTimer(Some(hwnd), id);
+        if !deliver(hwnd, event) {
+            SetTimer(Some(hwnd), id, RETRY_MS, None);
+        }
+    }
+    true
+}
+
+/// Hands `event` to the handler stored on `hwnd`; false if it was busy.
+///
+/// # Safety
+/// `hwnd`'s GWLP_USERDATA must be 0 or a live `*mut Handler`.
+unsafe fn deliver(hwnd: HWND, event: DesktopEvent) -> bool {
+    // SAFETY: see above; set in `create` / `create_overlay`, cleared before
+    // the handler is freed.
+    let handler = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Handler;
+    match unsafe { handler.as_mut() } {
+        Some(handler) => handler(event),
+        None => true,
+    }
+}
+
+/// Creates the reposition handle at `bounds`, sharing the clock's handler.
+fn create_overlay(bounds: PixelRect, handler: *mut Handler) -> ::windows::core::Result<HWND> {
+    // SAFETY: standard window creation; the handler outlives the window
+    // (`end_reposition` runs before it's freed).
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(overlay_proc),
+            hInstance: instance.into(),
+            // A system brush: owned by Windows, never freed by us.
+            hbrBackground: GetSysColorBrush(COLOR_HIGHLIGHT),
+            lpszClassName: w!("ChronosRepositionHandle"),
+            ..Default::default()
+        };
+        RegisterClassExW(&class);
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            w!("ChronosRepositionHandle"),
+            w!("Move Chronos"),
+            WS_POPUP | WS_VISIBLE,
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )?;
+        if let Err(error) = SetLayeredWindowAttributes(hwnd, COLORREF(0), HANDLE_ALPHA, LWA_ALPHA) {
+            let _ = DestroyWindow(hwnd);
+            return Err(error);
+        }
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, handler as isize);
+        let _ = SetForegroundWindow(hwnd);
+        Ok(hwnd)
+    }
+}
+
+unsafe extern "system" fn overlay_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // Drop and done are deferred to timers so they can be retried if the
+    // controller is busy (the drag's own messages can't be).
+    let defer = |id| {
+        // SAFETY: our own window.
+        unsafe { SetTimer(Some(hwnd), id, 1, None) };
+        LRESULT(0)
+    };
+    match msg {
+        // The whole handle is a title bar: Windows runs the drag natively.
+        WM_NCHITTEST => return LRESULT(HTCAPTION as isize),
+        WM_SETCURSOR => {
+            // SAFETY: a system cursor.
+            unsafe {
+                let _ = SetCursor(LoadCursorW(None, IDC_SIZEALL).ok());
+            }
+            return LRESULT(1);
+        }
+        WM_MOVE => {
+            let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+            // SAFETY: GWLP_USERDATA as set by `create_overlay`. A busy
+            // controller misses this move; the next one or the drop catches up.
+            unsafe { deliver(hwnd, DesktopEvent::Moved { x, y }) };
+            return LRESULT(0);
+        }
+        WM_EXITSIZEMOVE => return defer(DROP_TIMER),
+        WM_NCLBUTTONDBLCLK | WM_NCRBUTTONUP => return defer(DONE_TIMER),
+        WM_KEYDOWN if [VK_ESCAPE.0, VK_RETURN.0].contains(&(wparam.0 as u16)) => {
+            return defer(DONE_TIMER);
+        }
+        WM_TIMER if on_timer(hwnd, wparam.0) => return LRESULT(0),
+        WM_PAINT => {
+            paint_hint(hwnd);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    // SAFETY: default handling for everything else.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Draws the handle's instructions.
+fn paint_hint(hwnd: HWND) {
+    let mut text: Vec<u16> = "Drag to move the clock\nDouble-click or press Esc when done"
+        .encode_utf16()
+        .collect();
+    // SAFETY: standard WM_PAINT handling on our own window.
+    unsafe {
+        let mut paint = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut paint);
+        let mut area = RECT::default();
+        let _ = GetClientRect(hwnd, &mut area);
+        area.top += 8;
+        let _ = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, COLORREF(0x00FF_FFFF));
+        DrawTextW(hdc, &mut text, &mut area, DT_CENTER | DT_WORDBREAK);
+        let _ = EndPaint(hwnd, &paint);
+    }
+}
+
+fn rect_of(bounds: PixelRect) -> RECT {
+    RECT {
         left: bounds.x,
         top: bounds.y,
         right: bounds.x + bounds.width,
         bottom: bounds.y + bounds.height,
-    };
+    }
+}
+
+/// Effective DPI of the monitor containing most of `bounds`.
+fn dpi_at(bounds: PixelRect) -> f32 {
+    let rect = rect_of(bounds);
     let (mut x, mut y) = (96u32, 96u32);
     // SAFETY: local out-parameters.
     unsafe {
@@ -286,28 +485,81 @@ fn dpi_at(bounds: PixelRect) -> f32 {
     x as f32
 }
 
-/// The primary monitor's work area (excluding the taskbar) in screen pixels,
-/// and its effective DPI.
-pub fn primary_work_area() -> (PixelRect, f32) {
-    // SAFETY: local out-parameters.
+/// A connected monitor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Monitor {
+    /// Windows device name, e.g. `\\.\DISPLAY1`; stable while the monitor
+    /// stays on the same output.
+    pub name: String,
+    /// The work area (the screen minus the taskbar and docked toolbars), in
+    /// screen pixels.
+    pub work: PixelRect,
+    /// Effective DPI (96 = 100% scaling).
+    pub dpi: f32,
+    pub primary: bool,
+}
+
+/// Every connected monitor, the primary one first. If enumeration fails, the
+/// primary monitor is looked up directly; empty only if that fails too.
+pub fn monitors() -> Vec<Monitor> {
+    let mut found: Vec<Monitor> = Vec::new();
+    // SAFETY: the callback only runs during this call and receives a pointer
+    // to `found`, which outlives it.
     unsafe {
-        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let _ = GetMonitorInfoW(monitor, &mut info);
-        let (mut x, mut y) = (96u32, 96u32);
-        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
-        let work = info.rcWork;
-        (
-            PixelRect {
-                x: work.left,
-                y: work.top,
-                width: work.right - work.left,
-                height: work.bottom - work.top,
-            },
-            x as f32,
-        )
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect_monitor),
+            LPARAM(&mut found as *mut Vec<Monitor> as isize),
+        );
     }
+    if found.is_empty() {
+        // SAFETY: MONITOR_DEFAULTTOPRIMARY always returns a monitor.
+        let primary = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        found.extend(describe(primary));
+    }
+    found.sort_by_key(|monitor| !monitor.primary);
+    found
+}
+
+unsafe extern "system" fn collect_monitor(
+    monitor: HMONITOR,
+    _: HDC,
+    _: *mut RECT,
+    found: LPARAM,
+) -> BOOL {
+    // SAFETY: `found` is the `Vec` passed by `monitors`.
+    let found = unsafe { &mut *(found.0 as *mut Vec<Monitor>) };
+    found.extend(describe(monitor));
+    BOOL(1)
+}
+
+fn describe(monitor: HMONITOR) -> Option<Monitor> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let (mut x, mut y) = (96u32, 96u32);
+    // SAFETY: local out-parameters; MONITORINFOEXW starts with MONITORINFO.
+    unsafe {
+        if !GetMonitorInfoW(monitor, &mut info.monitorInfo as *mut MONITORINFO).as_bool() {
+            return None;
+        }
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+    }
+    let work = info.monitorInfo.rcWork;
+    let name_len = info
+        .szDevice
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(info.szDevice.len());
+    Some(Monitor {
+        name: String::from_utf16_lossy(&info.szDevice[..name_len]),
+        work: PixelRect {
+            x: work.left,
+            y: work.top,
+            width: work.right - work.left,
+            height: work.bottom - work.top,
+        },
+        dpi: x as f32,
+        primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+    })
 }

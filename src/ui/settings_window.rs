@@ -80,8 +80,8 @@ pub struct ContentEvent {
     pub open_config_folder: bool,
     /// The user switched launching at sign-in on or off.
     pub set_launch_at_startup: Option<bool>,
-    /// The user asked to try desktop mode again after it was unavailable.
-    pub retry_desktop: bool,
+    /// A button in the Desktop section (try again, move clock).
+    pub desktop: Option<desktop_panel::DesktopAction>,
 }
 
 /// UI-only state of the settings window, kept between frames.
@@ -199,7 +199,7 @@ pub fn contents(
         }
         SettingsTab::Layout => appearance_panel::layout_section(ui, &mut settings.layout),
         SettingsTab::Desktop => {
-            event.retry_desktop =
+            event.desktop =
                 desktop_panel::desktop_section(ui, &mut settings.desktop, &info.desktop);
         }
         SettingsTab::Behaviour => {

@@ -389,3 +389,52 @@ guard, so the hidden window is never left unguarded.
 
 The remaining cost is Direct3D 11 and the Intel driver, and Phase 6 will look at both.
 Windows 10 is still untested.
+
+## 13. Phase 5D results
+
+**Settings** (`[desktop]`): `dock_position` (nine anchors or `custom`), `monitor` (Windows
+device name such as `\\.\DISPLAY2`; omitted means the primary), `margin_x` / `margin_y`
+(0–400 logical pixels), `custom_x` / `custom_y` (offset from the monitor's work area, in
+logical pixels) and `snap_to_edges`. Old config files load unchanged: every new value has
+a default (top right of the primary monitor, 32 px margins, snapping on).
+
+**Placement** (`settings/docking.rs`, pure and unit-tested): the clock is placed in the
+chosen monitor's *work area*, so it never sits under the taskbar. Sizes, margins and
+custom offsets are logical and scaled by that monitor's DPI. Every result is clamped into
+the work area, so a position saved on a bigger monitor can't put the clock off-screen.
+Nothing assumes a screen size or a single monitor.
+
+**Following changes:** a desktop child window isn't sent display or work-area changes,
+so the controller re-computes the placement on every clock tick (one
+`EnumDisplayMonitors` call, microseconds) and moves the clock only if the result
+changed. This covers resolution and scaling changes, the taskbar moving or auto-hiding,
+and monitors being connected or disconnected. A disconnected monitor's name is kept: the
+clock uses the primary meanwhile and goes back when it reappears.
+
+**Reposition mode:** the clock itself stays a disabled child under the icons. Moving it
+shows a separate handle: a top-level, layered, *temporarily* topmost tool window over
+the clock, tinted with the system highlight colour and labelled with instructions. Its
+whole area reports `HTCAPTION`, so Windows runs the drag natively. Each `WM_MOVE` moves
+the clock with it. On drop (`WM_EXITSIZEMOVE`) the controller picks the monitor nearest
+the clock's centre and snaps to the nearest anchor within 40 logical pixels (if
+snapping is on), or else stores a custom offset. Double-click, right-click, Enter or Esc
+removes the handle. It's opened from the tray menu (**Move clock…**, desktop mode only)
+or Settings → Desktop. This is the only topmost window Chronos creates in desktop mode,
+and it exists only while the user is moving the clock.
+
+**Verified on Windows 11 build 26300** (release build, test config, one 3200 × 2000
+monitor at 175%):
+
+| Check | Result |
+|---|---|
+| Default placement | ✅ Top right, 32 px margins scaled to 56 px |
+| Choosing a dock position in Settings | ✅ Bottom centre: the clock moved instantly |
+| Move clock… | ✅ The tinted handle appeared over the clock, with its instructions |
+| Dragging the handle | ✅ The clock followed it; the drop was saved as `custom` (538, 573) |
+| Esc on the handle | ✅ The handle closed; the clock stayed; Settings showed "Custom" with the margins disabled |
+| Docking again from Settings | ✅ Top right restored |
+| Log | ✅ No warnings or errors |
+
+Snapping, multi-monitor choice and DPI scaling are covered by unit tests with a
+two-monitor, mixed-DPI layout. They weren't tested on real hardware: this machine has one
+monitor.

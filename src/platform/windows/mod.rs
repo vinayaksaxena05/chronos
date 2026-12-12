@@ -8,7 +8,7 @@ mod transparency;
 mod tray;
 mod window;
 
-pub use desktop_window::{DesktopClock, PixelRect, primary_work_area};
+pub use desktop_window::{DesktopClock, Monitor, PixelRect, monitors};
 pub use startup::{set_launch_at_startup, startup_state};
 pub use tray::Shell;
 pub use window::{guard_hidden_window_against_close, window_is_reachable};

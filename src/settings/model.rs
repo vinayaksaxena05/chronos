@@ -24,9 +24,8 @@ pub struct Settings {
     pub desktop: DesktopSettings,
 }
 
-/// Desktop-layer integration (work order Revision 2). Docking, monitor
-/// selection and margins arrive in Phase 5D.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Desktop-layer integration (work order Revision 2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopSettings {
     /// Draw the clock on the desktop itself: over the wallpaper, under the
@@ -34,6 +33,76 @@ pub struct DesktopSettings {
     /// When off (or when the desktop can't host it), Chronos uses window mode:
     /// the floating window configured by `[behaviour]`.
     pub desktop_mode: bool,
+    /// Where on the monitor's work area (the screen minus the taskbar) the
+    /// clock sits.
+    pub dock_position: DockPosition,
+    /// The monitor, by its Windows device name (e.g. `\\.\DISPLAY2`). `None`
+    /// means the primary monitor. Kept while that monitor is disconnected,
+    /// so the clock returns to it when it's plugged back in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<String>,
+    /// Gap from the work area's edges, in logical pixels (scaled by the
+    /// monitor's DPI).
+    pub margin_x: f32,
+    pub margin_y: f32,
+    /// For `DockPosition::Custom`: the clock's top-left, relative to the
+    /// work area's top-left, in logical pixels.
+    pub custom_x: f32,
+    pub custom_y: f32,
+    /// After repositioning, dock to the nearest position when the clock is
+    /// dropped close to it.
+    pub snap_to_edges: bool,
+}
+
+/// A docking position on a monitor's work area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DockPosition {
+    TopLeft,
+    TopCenter,
+    #[default]
+    TopRight,
+    CenterLeft,
+    Center,
+    CenterRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+    /// Wherever the user dragged it (`custom_x`, `custom_y`).
+    Custom,
+}
+
+impl DockPosition {
+    /// The nine anchored positions, row by row from the top-left.
+    pub const ANCHORS: [DockPosition; 9] = [
+        Self::TopLeft,
+        Self::TopCenter,
+        Self::TopRight,
+        Self::CenterLeft,
+        Self::Center,
+        Self::CenterRight,
+        Self::BottomLeft,
+        Self::BottomCenter,
+        Self::BottomRight,
+    ];
+
+    /// Horizontal and vertical placement as fractions (0 = start, 0.5 =
+    /// centre, 1 = end); `None` for `Custom`.
+    pub fn fractions(self) -> Option<(f32, f32)> {
+        let (column, row) = match self {
+            Self::TopLeft => (0.0, 0.0),
+            Self::TopCenter => (0.5, 0.0),
+            Self::TopRight => (1.0, 0.0),
+            Self::CenterLeft => (0.0, 0.5),
+            Self::Center => (0.5, 0.5),
+            Self::CenterRight => (1.0, 0.5),
+            Self::BottomLeft => (0.0, 1.0),
+            Self::BottomCenter => (0.5, 1.0),
+            Self::BottomRight => (1.0, 1.0),
+            Self::Custom => return None,
+        };
+        Some((column, row))
+    }
 }
 
 /// How the clock window behaves in window mode (`desktop_mode = false`).
