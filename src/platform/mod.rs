@@ -35,6 +35,9 @@ pub enum ShellCommand {
     /// Desktop mode: the desktop may have been recreated (Explorer restarted)
     /// or a scheduled retry is due; re-attach the clock if it was lost.
     ReattachDesktop,
+    /// The computer woke from sleep, or the system time or time zone changed:
+    /// the next clock update was scheduled under the old time, so redraw now.
+    TimeChanged,
     /// The tray menu's Quit, or Windows asking the app to close (e.g.
     /// `taskkill` without `/F`).
     Quit,

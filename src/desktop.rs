@@ -305,6 +305,7 @@ fn message_loop(runtime: &Rc<RefCell<DesktopRuntime>>, shell: &Shell) -> Outcome
                 ShellCommand::Quit => return Outcome::Quit,
                 ShellCommand::Reposition => toggle_reposition(runtime),
                 ShellCommand::ReattachDesktop => reattach(runtime, shell),
+                ShellCommand::TimeChanged => runtime.borrow_mut().tick(true),
                 ShellCommand::OpenSettings => match open_settings(runtime, shell, &mut ui_state) {
                     SettingsClosed::Normally => {}
                     SettingsClosed::Quit => return Outcome::Quit,
@@ -402,6 +403,7 @@ impl eframe::App for SettingsApp<'_> {
                 ShellCommand::OpenSettings => ctx.send_viewport_cmd(egui::ViewportCommand::Focus),
                 ShellCommand::Reposition => toggle_reposition(self.runtime),
                 ShellCommand::ReattachDesktop => reattach(self.runtime, self.shell),
+                ShellCommand::TimeChanged => self.runtime.borrow_mut().tick(true),
                 ShellCommand::ToggleAlwaysOnTop | ShellCommand::ToggleClickThrough => {}
             }
         }

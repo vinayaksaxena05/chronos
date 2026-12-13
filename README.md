@@ -3,8 +3,9 @@
 A lightweight, customizable desktop clock for Windows 10 and 11, written in Rust with
 [egui](https://github.com/emilk/egui)/eframe.
 
-> **Status:** Revision 2 (desktop-layer integration) complete on Windows 11; its validation
-> matrix is in [docs/desktop-integration.md](docs/desktop-integration.md#15-phase-5f-validation-matrix). By default the clock is
+> **Status:** Phase 6 (optimization) done: the desktop clock idles at about 10 MB private
+> memory and under 0.1% of one CPU core. Revision 2 (desktop-layer integration) is complete
+> on Windows 11; its validation matrix is in [docs/desktop-integration.md](docs/desktop-integration.md#15-phase-5f-validation-matrix). By default the clock is
 > part of the Windows desktop: only the time and date are drawn, over the wallpaper and
 > under the desktop icons, with a fully transparent background. Every application covers
 > it, and it never takes a click. Settings open from the tray icon. Window mode, the
@@ -369,12 +370,35 @@ Release build, measured with `tasklist` on Windows 11 with Intel integrated grap
 | 5B, desktop mode | 4.5 MB | ~63 MB | 0 s | No OpenGL. Most of the remainder is Direct3D 11 and the Intel driver (DirectComposition needs a D3D device) |
 | 5B, Settings open | — | ~125–140 MB | — | eframe and OpenGL load while Settings is open |
 
+**Phase 6** measured with `typeperf` (Windows performance counters, sampled every 5 s), so
+private bytes, threads and handles are now included. "Private" is memory Chronos itself
+allocated; working set also counts shared DLL pages.
+
+| Phase 6, release build | Working set | Private | Average CPU (one core) | Threads |
+|---|---|---|---|---|
+| Desktop mode, seconds, **before** (GPU Direct3D device) | 57.3 MB | 56.5 MB | 0.169% | 4 |
+| Desktop mode, seconds (WARP device) | 27.8 MB | 10.7 MB | 0.068% | 12 |
+| Desktop mode, minutes only (WARP) | 26.2 MB | 9.7 MB | 0.000% over 2 min | 9 |
+| Desktop mode, Settings open | ~96 MB | ~49 MB | 0.4% | 16 |
+| Desktop mode, after closing Settings (5 open/close cycles) | ~60 MB | 35–36 MB, no growth | 0.057% | 11 |
+| Window mode, seconds (eframe + OpenGL) | 89.8 MB | 52.5 MB | 0.393% | 7 |
+
+Later the same day, after the PC had been asleep, both builds were measured again side by
+side: WARP 0.20% CPU and 10.8 MB private, the GPU device **5.4%** CPU (peaks of 16.8%)
+and 64.9 MB. CPU percentages vary with the machine's power state, so compare rows
+measured together. A 30-minute run that included a real sleep/resume and five
+open/close cycles of Settings showed no growth: private memory 28–30 MB, handles flat
+at 304.
+
+Window mode was confirmed to draw exactly once per second (trace log), so its higher cost
+is eframe's per-frame work and the OpenGL driver, not extra wake-ups.
+
 The tick itself adds no measurable memory: the working set stays flat while ticking.
 
-Working set includes shared system and driver DLL pages, so it overstates what Chronos
-itself costs. Private bytes are the fairer number to compare against the 30 MB target, and
-Phase 6 will measure them. Either way, the OpenGL driver is the main cost, and Phase 6 will
-compare it against wgpu (DirectX 12) on the same machine.
+The default desktop mode no longer uses OpenGL or the GPU at all, and stays far under the
+30 MB target (about 10 MB private). The wgpu comparison planned earlier was therefore
+dropped: it could only help window mode, the fallback, at the cost of a large new
+dependency.
 
 ## Known issues
 
@@ -386,8 +410,9 @@ compare it against wgpu (DirectX 12) on the same machine.
 - **The Settings window can lag a drag.** After moving the clock with the handle, an
   open Settings window shows the new position once the mouse passes over it.
 - **Settings memory stays partly loaded.** After Settings has been opened once, the
-  process keeps eframe's event loop and the OpenGL driver loaded: about 85–90 MB instead
-  of about 63 MB. To be addressed in Phase 6.
+  process keeps eframe's event loop and the OpenGL driver loaded: about 35 MB private
+  (60 MB working set) instead of about 10 MB. It doesn't grow with further use. Freeing it
+  would mean running Settings in a separate process; not worth it for 25 MB.
 - **A graceful close while Settings is open closes only Settings.** `taskkill` without
   `/F` sends Settings the close request, and closing Settings never quits Chronos (by
   design). A second request quits it.
@@ -431,7 +456,8 @@ compare it against wgpu (DirectX 12) on the same machine.
      - 5E Explorer-restart recovery and reposition-handle behaviour ✅
      - 5F validation matrix ✅ (Windows 11; Windows 10 not available), including 5C's
        transparency checks over different wallpapers
-6. Optimization: CPU and memory profiling, sleep/resume, long-running stability
+6. **Optimization** ✅: Direct3D on the CPU (WARP) for the desktop clock, redraw on
+   resume and time changes, sleep/resume and long-run tests (see Measurements)
 7. Packaging: icon, standalone executable, install documentation
 
 ## Privacy

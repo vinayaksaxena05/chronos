@@ -344,7 +344,11 @@ impl<'a> ChronosApp<'a> {
                     behaviour.click_through = !behaviour.click_through;
                     self.config.mark_changed(Instant::now());
                 }
-                ShellCommand::Reposition | ShellCommand::ReattachDesktop => {}
+                // TimeChanged: queuing it already requested a repaint, which reads
+                // the clock afresh and reschedules the next one.
+                ShellCommand::Reposition
+                | ShellCommand::ReattachDesktop
+                | ShellCommand::TimeChanged => {}
                 ShellCommand::Quit => {
                     ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
                 }

@@ -30,10 +30,10 @@ use ::windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW,
     HICON, HMENU, ICONINFO, KillTimer, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    PostMessageW, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    WM_APP, WM_CLOSE, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    PBT_APMRESUMEAUTOMATIC, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, WM_APP, WM_CLOSE, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_TIMECHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use ::windows::core::{PCWSTR, w};
 use eframe::egui;
@@ -288,6 +288,16 @@ unsafe extern "system" fn window_proc(
         WM_CLOSE => {
             shared.push(ShellCommand::Quit);
             LRESULT(0)
+        }
+        WM_TIMECHANGE => {
+            log::info!("the system time changed; redrawing the clock");
+            shared.push(ShellCommand::TimeChanged);
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST if wparam.0 == PBT_APMRESUMEAUTOMATIC as usize => {
+            log::info!("resumed from sleep; redrawing the clock");
+            shared.push(ShellCommand::TimeChanged);
+            LRESULT(1)
         }
         WM_TIMER if wparam.0 == REATTACH_TIMER => {
             // SAFETY: our own one-shot timer.

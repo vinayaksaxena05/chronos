@@ -17,7 +17,7 @@ use ::windows::Win32::Graphics::Direct2D::{
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
     ID2D1DeviceContext, ID2D1Factory1,
 };
-use ::windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use ::windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use ::windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
 };
@@ -84,18 +84,29 @@ impl Compositor {
         // SAFETY: COM object creation; every returned interface is owned and
         // released by drop.
         unsafe {
+            // WARP (Direct3D on the CPU) first. Measured in Phase 6 at one redraw a
+            // second: 10.7 MB private memory instead of 56.5 MB with the GPU
+            // driver, and less CPU. A GPU driver reset (e.g. on resume) also can't
+            // take a WARP device away. The GPU is only a fallback.
+            let mut created = Err(::windows::core::Error::empty());
             let mut device: Option<ID3D11Device> = None;
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                None,
-            )?;
+            for driver in [D3D_DRIVER_TYPE_WARP, D3D_DRIVER_TYPE_HARDWARE] {
+                created = D3D11CreateDevice(
+                    None,
+                    driver,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    None,
+                );
+                if created.is_ok() {
+                    break;
+                }
+            }
+            created?;
             let d3d = device.ok_or_else(::windows::core::Error::empty)?;
             let dxgi: IDXGIDevice = d3d.cast()?;
 
