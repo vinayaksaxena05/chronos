@@ -29,7 +29,7 @@ pub const SAVE_DELAY: Duration = Duration::from_secs(1);
 
 const HEADER: &str = "\
 # Chronos settings.
-# Written by the settings window (right-click the clock, then Settings...).
+# Written by the Settings window (click the Chronos tray icon to open it).
 # You can also edit this file while Chronos is closed: a missing value uses its
 # default, and an invalid value is reset to its default when Chronos starts.
 

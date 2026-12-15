@@ -273,7 +273,7 @@ pixel position, then destroys it. On the classic (Windows 10) layout, `progman` 
 | `src/settings/docking.rs` (new, in the library) | Pure, unit-tested geometry: anchor + margins + work area + clock size → position; snapping to the nearest anchor |
 | `src/app.rs`, `src/main.rs` | The new lifecycle: a Win32 message loop with the desktop clock; eframe launched on demand for Settings (or window mode) |
 | `src/ui/desktop_panel.rs` (new) | The Desktop settings section: mode, monitor, dock position, margins, snapping, reposition |
-| `README.md`, this document | Architecture, the validation matrix and its results |
+| `docs/DEVELOPMENT.md`, this document | Architecture, the validation matrix and its results |
 
 **Settings model:** I propose implementing the work order's `DesktopSettings` with three
 adjustments, for your review:

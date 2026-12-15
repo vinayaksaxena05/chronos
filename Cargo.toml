@@ -67,7 +67,7 @@ png = "0.18"
 opt-level = "z"
 # Thin rather than full ("fat") LTO: with the Phase 5 code, full LTO makes rustc 1.100.1
 # crash inside LLVM (STATUS_ILLEGAL_INSTRUCTION) at opt-level "z" and "s" alike. Thin LTO
-# still optimizes across crates. Retry full LTO on newer toolchains (see README).
+# still optimizes across crates. Retry full LTO on newer toolchains (see docs/DEVELOPMENT.md).
 lto = "thin"
 codegen-units = 1
 strip = true
