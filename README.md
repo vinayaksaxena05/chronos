@@ -3,8 +3,9 @@
 A lightweight, customizable desktop clock for Windows 10 and 11, written in Rust with
 [egui](https://github.com/emilk/egui)/eframe.
 
-> **Status:** Phase 6 (optimization) done: the desktop clock idles at about 10 MB private
-> memory and under 0.1% of one CPU core. Revision 2 (desktop-layer integration) is complete
+> **Status:** v0.1.0, all seven phases done. Chronos is a single standalone `chronos.exe`
+> (see [Installing](#installing)). The desktop clock idles at about 10 MB private memory
+> and under 0.1% of one CPU core. Revision 2 (desktop-layer integration) is complete
 > on Windows 11; its validation matrix is in [docs/desktop-integration.md](docs/desktop-integration.md#15-phase-5f-validation-matrix). By default the clock is
 > part of the Windows desktop: only the time and date are drawn, over the wallpaper and
 > under the desktop icons, with a fully transparent background. Every application covers
@@ -19,6 +20,31 @@ A lightweight, customizable desktop clock for Windows 10 and 11, written in Rust
 - Use as little memory and CPU as practical while idle: no busy loops, no extra threads,
   no network access, no telemetry.
 - Keep preferences in a plain TOML file instead of a database.
+
+## Installing
+
+Chronos is a single program file with nothing to install.
+
+1. Download `chronos.exe` from the
+   [Releases page](https://github.com/vinayaksaxena05/chronos/releases).
+2. Put it somewhere permanent, for example `%LOCALAPPDATA%\Programs\Chronos\`.
+   **Start with Windows** remembers this location, so move the file before turning that on.
+3. Double-click it. The clock appears on the desktop, and its tray icon opens Settings.
+
+The file isn't code-signed, so the first time Windows SmartScreen may say it "protected your
+PC". Choose **More info → Run anyway** if you trust the download.
+
+Chronos needs no administrator rights, and no Visual C++ runtime: the C runtime is built
+in.
+
+**Supported Windows versions:** Windows 11 (tested on build 26300) and Windows 10 version
+1703 or later (supported by design, not yet tested), 64-bit (x64) only. The desktop clock
+needs Explorer as the shell. Elsewhere Chronos falls back to a floating window and says
+why (see
+[unsupported shell configurations](docs/desktop-integration.md#unsupported-shell-configurations)).
+
+**Uninstalling:** turn off **Start with Windows** (Settings → Behaviour), quit Chronos
+from its tray icon, then delete `chronos.exe` and the `%APPDATA%\Chronos` folder.
 
 ## Building
 
@@ -37,6 +63,13 @@ cargo test
 Enable diagnostic logging in debug builds with `$env:RUST_LOG = "debug"`.
 
 The release binary is written to `target\release\chronos.exe`.
+It's self-contained:
+
+- `build.rs` embeds the icon, version details and application manifest from `assets\`,
+  using the Windows SDK's resource compiler `rc.exe`.
+- `.cargo\config.toml` links the C runtime statically.
+- `assets\chronos.ico` is generated from the icon drawing in `src\utils\icon.rs`;
+  regenerate it with `cargo run --example make_icon` after changing that drawing.
 
 ## Configuration
 
@@ -402,6 +435,9 @@ dependency.
 
 ## Known issues
 
+- **The exe isn't code-signed**, so SmartScreen warns on first run (see Installing). Signing
+  needs a paid certificate. The clean-install test ran the lone exe from an empty folder
+  with a fresh settings location on this PC, not on a freshly installed Windows.
 - **Not validated on Windows 10.** The classic desktop layout is implemented from research
   but hasn't run on a Windows 10 machine. Changing the display resolution also hasn't been
   tested on screen (placement is recomputed every tick and unit-tested).
@@ -458,7 +494,8 @@ dependency.
        transparency checks over different wallpapers
 6. **Optimization** ✅: Direct3D on the CPU (WARP) for the desktop clock, redraw on
    resume and time changes, sleep/resume and long-run tests (see Measurements)
-7. Packaging: icon, standalone executable, install documentation
+7. **Packaging** ✅: generated icon, version details and manifest embedded in the exe,
+   static C runtime, clean first-run test, install documentation, MIT license
 
 ## Privacy
 
@@ -466,4 +503,4 @@ Chronos makes no network connections and collects no data.
 
 ## License
 
-Not yet chosen.
+[MIT](LICENSE) © 2026 Vinayak Saxena.

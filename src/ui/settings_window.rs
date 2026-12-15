@@ -298,7 +298,7 @@ fn about_section(ui: &mut egui::Ui, settings: &mut Settings, config: &ConfigInfo
             ui.end_row();
 
             ui.label("License");
-            ui.label(license_text());
+            ui.label(env!("CARGO_PKG_LICENSE"));
             ui.end_row();
 
             ui.label("Settings file");
@@ -342,12 +342,4 @@ fn about_section(ui: &mut egui::Ui, settings: &mut Settings, config: &ConfigInfo
     ui.add_space(4.0);
     ui.weak("Changes are saved automatically about a second after you make them.");
     open_folder
-}
-
-/// The `license` field from Cargo.toml, or a clear note when none is set yet.
-fn license_text() -> &'static str {
-    match env!("CARGO_PKG_LICENSE") {
-        "" => "Not yet specified",
-        license => license,
-    }
 }

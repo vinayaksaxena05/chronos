@@ -1,6 +1,6 @@
 //! The Chronos icon, drawn in code: a dark clock face with a white rim and
-//! hands at ten past ten. Used for the window and the tray until Phase 7
-//! packages a proper icon file.
+//! hands at ten past ten. Used for the window and the tray, and rendered into
+//! `assets/chronos.ico` for the exe by `examples/make_icon.rs`.
 
 /// Face colour, matching the default clock background.
 const FACE: [f32; 3] = [16.0, 21.0, 31.0];
