@@ -102,6 +102,7 @@ background_color = "#10151F"
 window_opacity = 0.9           # 0.0–1.0, background only
 time_opacity = 1.0
 date_opacity = 0.75
+media_opacity = 0.9            # media panel background
 
 [layout]
 horizontal_align = "center"    # left, center, right

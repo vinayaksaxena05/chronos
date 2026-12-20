@@ -182,6 +182,9 @@ pub struct AppearanceSettings {
     pub time_opacity: f32,
     #[serde(serialize_with = "tidy_f32")]
     pub date_opacity: f32,
+    /// The media panel's background (it uses `background_color`).
+    #[serde(serialize_with = "tidy_f32")]
+    pub media_opacity: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

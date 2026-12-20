@@ -196,20 +196,25 @@ pub fn appearance_section(
             ui.end_row();
 
             ui.label("Background");
-            ui.add_enabled_ui(!desktop_active, |ui| {
-                color_button(ui, &mut appearance.background_color);
-            });
+            // The colour also fills the media panel, which is on the desktop.
+            color_button(ui, &mut appearance.background_color);
             ui.add_enabled_ui(!desktop_active, |ui| {
                 opacity_slider(ui, &mut appearance.window_opacity);
             });
+            ui.end_row();
+
+            ui.label("Media panel");
+            ui.label("");
+            opacity_slider(ui, &mut appearance.media_opacity);
             ui.end_row();
         });
 
     ui.add_space(8.0);
     if desktop_active {
         ui.weak(
-            "On the desktop the background is always fully transparent: only the time and date \
-             are drawn, over your wallpaper. The background settings apply in window mode.",
+            "On the desktop the clock has no background: only the time and date are drawn, over \
+             your wallpaper. The background colour fills the media panel; its opacity applies in \
+             window mode.",
         );
     } else {
         ui.weak("Background opacity only affects the background; text keeps its own opacity.");

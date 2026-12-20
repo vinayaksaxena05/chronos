@@ -743,6 +743,7 @@ fn media_panel(
 ) -> MediaPanel {
     let t = &settings.typography;
     let a = &settings.appearance;
+    let (text, secondary) = panel_text(a.background_color);
     MediaPanel {
         title: session.display_title().to_owned(),
         artist: session.display_artist().map(str::to_owned),
@@ -759,10 +760,22 @@ fn media_panel(
         seekable: session.controls.seek,
         family: t.date_font.clone(),
         weight: t.date_weight,
-        text_rgba: rgba(a.time_color, 1.0),
-        secondary_rgba: rgba(a.date_color, 1.0),
-        background_rgba: rgba(a.background_color, a.window_opacity),
+        text_rgba: text,
+        secondary_rgba: secondary,
+        background_rgba: rgba(a.background_color, a.media_opacity),
         scale: t.date_size * settings.layout.scale / DESIGN_DATE_SIZE,
+    }
+}
+
+/// Text colours that read on the panel's background, whatever the clock's own
+/// colours are: light on a dark background, dark on a light one.
+fn panel_text(background: Rgb) -> ([f32; 4], [f32; 4]) {
+    let [r, g, b, _] = rgba(background, 1.0);
+    // Rec. 709 weights on the sRGB values: plenty to pick a side.
+    if 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.5 {
+        ([0.95, 0.95, 0.95, 1.0], [0.65, 0.65, 0.65, 1.0])
+    } else {
+        ([0.1, 0.1, 0.1, 1.0], [0.36, 0.36, 0.36, 1.0])
     }
 }
 
@@ -1072,6 +1085,22 @@ mod tests {
     }
 
     #[test]
+    fn media_panel_text_reads_on_its_background_not_in_clock_colours() {
+        let mut settings = Settings::default();
+        // A purple time and dark-grey date, unreadable on the dark panel.
+        settings.appearance.time_color = Rgb::new(0x65, 0x52, 0x7D);
+        settings.appearance.date_color = Rgb::new(0x40, 0x40, 0x40);
+        settings.appearance.media_opacity = 0.6;
+        let dark = sample_panel(&settings);
+        assert_eq!(dark.text_rgba, [0.95, 0.95, 0.95, 1.0]);
+        assert_eq!(dark.background_rgba[3], 0.6);
+        settings.appearance.background_color = Rgb::new(0xF0, 0xF0, 0xF0);
+        let light = sample_panel(&settings);
+        assert_eq!(light.text_rgba, [0.1, 0.1, 0.1, 1.0]);
+        assert!(light.secondary_rgba[0] < 0.5);
+    }
+
+    #[test]
     fn media_panel_scales_with_the_date_and_keeps_its_place() {
         let settings = Settings::default();
         let date = PixelRect {
@@ -1082,10 +1111,10 @@ mod tests {
         };
         let closed = media_indicator(&settings, date, 144.0, WORK, false, sample_panel(&settings));
         let open = media_indicator(&settings, date, 144.0, WORK, true, sample_panel(&settings));
-        // 320 × 184 DIPs at 150%; opening changes nothing but `expanded`.
+        // 320 × 156 DIPs at 150%; opening changes nothing but `expanded`.
         assert_eq!(
             (closed.panel_bounds.width, closed.panel_bounds.height),
-            (480, 276)
+            (480, 234)
         );
         assert_eq!(closed.panel_bounds, open.panel_bounds);
         assert!(open.expanded && !closed.expanded);

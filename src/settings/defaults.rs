@@ -82,6 +82,7 @@ impl Default for AppearanceSettings {
             window_opacity: 0.90,
             time_opacity: 1.0,
             date_opacity: 0.75,
+            media_opacity: 0.90,
         }
     }
 }

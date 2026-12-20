@@ -91,6 +91,13 @@ impl Settings {
             "appearance.date_opacity",
             &mut issues,
         );
+        clamp_f32(
+            &mut a.media_opacity,
+            OPACITY_RANGE,
+            da.media_opacity,
+            "appearance.media_opacity",
+            &mut issues,
+        );
 
         let l = &mut self.layout;
         let dl = &defaults.layout;

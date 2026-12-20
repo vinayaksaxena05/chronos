@@ -3,15 +3,17 @@
 //! (the default 18-pt date), everything multiplied by `scale`:
 //!
 //! ```text
-//! ┌──────────────────────────────────────┐   320 × 184, radius 12, padding 16
-//! │ ┌──────┐  Title (15, time colour)    │
-//! │ │  ♪   │  Artist (13, date colour)   │   artwork 64 × 64, radius 4
-//! │ └──────┘  App (12, date colour 60%)  │
-//! │ ━━━━━━━━━━━━━━━━●━━━━━━━━━━━━━━━━━━  │   progress 3 thick, dot radius 6 if seekable
-//! │ 1:24                            3:58 │   times 12, tabular
-//! │          |◀     ▶     ▶|            │   controls: 32 / 40 / 32 targets
-//! └──────────────────────────────────────┘
+//! ╭──────────────────────────────────────╮   320 × 156, radius 20, padding 12
+//! │ ╭──────╮  Title (15, primary)        │
+//! │ │  ♪   │  Artist (13, secondary)     │   artwork 64 × 64, radius 8, outlined
+//! │ ╰──────╯  App (12, secondary 60%)    │
+//! │ 1:24 ━━━━━━━━━━●━━━━━━━━━━━━━━  3:58 │   bar 3 thick, dot radius 6 if seekable;
+//! │                                      │   times 12, tabular, 44 wide, at its ends
+//! │          (|◀)  ( ▶ )  (▶|)           │   outlined circles: 32 / 40 / 32
+//! ╰──────────────────────────────────────╯
 //! ```
+//!
+//! Text colours are chosen to read on the background (see `desktop::panel_text`).
 
 use std::time::Duration;
 
@@ -39,23 +41,30 @@ use chronos::media::{Artwork, MediaButton};
 use super::media_window::MediaPanel;
 
 /// The panel's size in DIPs at scale 1.0.
-pub const SIZE: (f32, f32) = (320.0, 184.0);
-const PAD: f32 = 16.0;
-const RADIUS: f32 = 12.0;
+pub const SIZE: (f32, f32) = (320.0, 156.0);
+const PAD: f32 = 12.0;
+const RADIUS: f32 = 20.0;
 const ART: f32 = 64.0;
-const ART_RADIUS: f32 = 4.0;
+/// Nested in the panel's corner: its radius less the padding.
+const ART_RADIUS: f32 = RADIUS - PAD;
 const TEXT_X: f32 = PAD + ART + 12.0;
-/// Tops of the title, artist and app rows: on the 4-DIP grid, spanning the
-/// artwork's height (16–80). A missing artist moves the app up a row.
-const TEXT_ROWS: [f32; 3] = [20.0, 44.0, 64.0];
-/// One 16-DIP group gap below the artwork.
-const PROGRESS_Y: f32 = PAD + ART + 16.0;
+/// Tops of the title, artist and app rows, spanning the artwork's height
+/// (12–76). A missing artist moves the app up a row.
+const TEXT_ROWS: [f32; 3] = [16.0, 40.0, 60.0];
+/// The slider bar's centre line, one 16-DIP gap below the artwork, with the
+/// elapsed and total times at its ends.
+const SLIDER_Y: f32 = PAD + ART + 16.0;
 const PROGRESS_THICKNESS: f32 = 3.0;
-const TIMES_Y: f32 = PROGRESS_Y + 8.0;
-const CONTROLS_Y: f32 = TIMES_Y + 24.0;
+const TIME_WIDTH: f32 = 44.0;
+const TIME_GAP: f32 = 8.0;
+const BAR_LEFT: f32 = PAD + TIME_WIDTH + TIME_GAP;
+const BAR_RIGHT: f32 = SIZE.0 - BAR_LEFT;
+const CONTROLS_Y: f32 = SLIDER_Y + 12.0;
 const CONTROL: f32 = 32.0;
 const MAIN_CONTROL: f32 = 40.0;
-const CONTROL_GAP: f32 = 8.0;
+const CONTROL_GAP: f32 = 12.0;
+/// Outlines of the artwork and the buttons, as the text colour's alpha.
+const OUTLINE: f32 = 0.18;
 /// The seek slider's dot (radius).
 const DOT: f32 = 6.0;
 /// How far around the slider's bar a press still grabs it.
@@ -71,9 +80,9 @@ pub(super) enum Hit {
 /// What the point (`x`, `y`), in DIPs at scale 1.0 from the panel's
 /// top-left, is over.
 pub(super) fn hit(x: f32, y: f32) -> Option<Hit> {
-    let along = (PAD - SLIDER_REACH..=SIZE.0 - PAD + SLIDER_REACH).contains(&x);
-    let across =
-        (PROGRESS_Y - SLIDER_REACH..=PROGRESS_Y + PROGRESS_THICKNESS + SLIDER_REACH).contains(&y);
+    let along = (BAR_LEFT - SLIDER_REACH..=BAR_RIGHT + SLIDER_REACH).contains(&x);
+    let reach = PROGRESS_THICKNESS / 2.0 + SLIDER_REACH;
+    let across = (SLIDER_Y - reach..=SLIDER_Y + reach).contains(&y);
     if along && across {
         return Some(Hit::Slider);
     }
@@ -87,7 +96,7 @@ pub(super) fn hit(x: f32, y: f32) -> Option<Hit> {
 
 /// How far along the slider `x` (as in `hit`) is, 0–1.
 pub(super) fn slider_fraction(x: f32) -> f32 {
-    ((x - PAD) / (SIZE.0 - 2.0 * PAD)).clamp(0.0, 1.0)
+    ((x - BAR_LEFT) / (BAR_RIGHT - BAR_LEFT)).clamp(0.0, 1.0)
 }
 
 /// Each control's square, (button, left, top, side) at scale 1.0: a centred
@@ -204,6 +213,22 @@ pub(super) unsafe fn paint(
                 draw(&note, art, art, faint(0.35))?;
             }
         }
+        let outline = context.CreateSolidColorBrush(&colour(faint(OUTLINE)), None)?;
+        context.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: rect(
+                    tile.left + 0.5,
+                    tile.top + 0.5,
+                    tile.right - 0.5,
+                    tile.bottom - 0.5,
+                ),
+                radiusX: ART_RADIUS * k,
+                radiusY: ART_RADIUS * k,
+            },
+            &outline,
+            1.0,
+            None,
+        );
 
         // Title, artist, app: one line each, cut with an ellipsis.
         let text_width = SIZE.0 - TEXT_X - PAD;
@@ -227,11 +252,12 @@ pub(super) unsafe fn paint(
 
         // Progress: only when the duration is known.
         if let Some((position, duration)) = panel.progress {
+            let half = PROGRESS_THICKNESS / 2.0;
             let track = rect(
-                PAD * k,
-                PROGRESS_Y * k,
-                width - PAD * k,
-                (PROGRESS_Y + PROGRESS_THICKNESS) * k,
+                BAR_LEFT * k,
+                (SLIDER_Y - half) * k,
+                BAR_RIGHT * k,
+                (SLIDER_Y + half) * k,
             );
             fill(track, PROGRESS_THICKNESS * k / 2.0, faint(0.2))?;
             let done = fraction(position, duration);
@@ -256,28 +282,21 @@ pub(super) unsafe fn paint(
                     &brush,
                 );
             }
-            let times_width = (SIZE.0 - 2.0 * PAD) / 2.0;
-            let elapsed = text.line(
-                &clock_time(position),
-                12.0,
-                times_width,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                true,
-            )?;
-            draw(&elapsed, PAD * k, TIMES_Y * k, panel.secondary_rgba)?;
-            let total = text.line(
-                &clock_time(duration),
-                12.0,
-                times_width,
-                DWRITE_TEXT_ALIGNMENT_TRAILING,
-                true,
-            )?;
-            draw(
-                &total,
-                (PAD + times_width) * k,
-                TIMES_Y * k,
-                panel.secondary_rgba,
-            )?;
+            // The times sit at the bar's ends, centred on its line.
+            for (time, align, left) in [
+                (position, DWRITE_TEXT_ALIGNMENT_LEADING, PAD),
+                (
+                    duration,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    BAR_RIGHT + TIME_GAP,
+                ),
+            ] {
+                let layout = text.line(&clock_time(time), 12.0, TIME_WIDTH, align, true)?;
+                let mut metrics = Default::default();
+                layout.GetMetrics(&mut metrics)?;
+                let top = SLIDER_Y * k - metrics.height / 2.0;
+                draw(&layout, left * k, top, panel.secondary_rgba)?;
+            }
         }
 
         // Controls, centred: previous, play/pause, next; faint when the app
@@ -289,11 +308,26 @@ pub(super) unsafe fn paint(
                 MediaButton::PlayPause => (middle, 20.0),
                 MediaButton::Next => (NEXT, 16.0),
             };
-            let rgba = if enabled {
-                panel.text_rgba
+            let (rgba, ring) = if enabled {
+                (panel.text_rgba, OUTLINE)
             } else {
-                dim(panel.text_rgba, 0.3)
+                (dim(panel.text_rgba, 0.3), OUTLINE * 0.5)
             };
+            let brush = context.CreateSolidColorBrush(&colour(faint(ring)), None)?;
+            let radius = (side * k - 1.0) / 2.0;
+            context.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 {
+                        X: (left + side / 2.0) * k,
+                        Y: (top + side / 2.0) * k,
+                    },
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                &brush,
+                1.0,
+                None,
+            );
             let layout = text.glyph(icon_font, glyph, glyph_size, side)?;
             draw(&layout, left * k, top * k, rgba)?;
         }
@@ -496,10 +530,10 @@ mod tests {
         assert_eq!(hit(left + side + CONTROL_GAP / 2.0, top + side / 2.0), None);
         assert_eq!(hit(PAD + 8.0, PAD + 8.0), None);
         // The slider grabs a little around its bar, end to end.
-        assert_eq!(hit(PAD - 4.0, PROGRESS_Y + 1.0), Some(Hit::Slider));
-        assert_eq!(hit(SIZE.0 - PAD + 4.0, PROGRESS_Y - 6.0), Some(Hit::Slider));
-        assert_eq!(hit(SIZE.0 / 2.0, PROGRESS_Y - SLIDER_REACH - 1.0), None);
-        assert_eq!(slider_fraction(PAD), 0.0);
+        assert_eq!(hit(BAR_LEFT - 4.0, SLIDER_Y + 1.0), Some(Hit::Slider));
+        assert_eq!(hit(BAR_RIGHT + 4.0, SLIDER_Y - 6.0), Some(Hit::Slider));
+        assert_eq!(hit(SIZE.0 / 2.0, SLIDER_Y - SLIDER_REACH - 2.0), None);
+        assert_eq!(slider_fraction(BAR_LEFT), 0.0);
         assert_eq!(slider_fraction(SIZE.0 / 2.0), 0.5);
         assert_eq!(slider_fraction(-50.0), 0.0);
         assert_eq!(slider_fraction(SIZE.0 + 50.0), 1.0);

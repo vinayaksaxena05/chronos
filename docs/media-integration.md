@@ -227,7 +227,7 @@ The spec's `src/renderer/media_*.rs` (egui) and its eight `src/media/*` modules 
 enabled = true          # nothing shows without a media session; false removes the feature
 ```
 
-Everything else is inherited from the existing appearance settings: date font and weight, time and date colours and opacities, scale, and dock position (which decides up or down). The panel background uses the existing `background_color` and `window_opacity` (Settings → Appearance re-enables those two controls when media is on; today they're greyed out in desktop mode).
+Everything else is inherited from the existing appearance settings: date font and weight, time and date colours and opacities, scale, and dock position (which decides up or down). The panel background uses the existing `background_color` with its own `appearance.media_opacity` (added in Phase 6b at the user's request; Settings → Appearance → "Media panel"). Its text colours are chosen to read on that background, not taken from the clock.
 
 **Scope:** v1.0.0 is **desktop mode only**. Window mode (the eframe fallback) shows no media.
 
@@ -237,7 +237,7 @@ Later, if there's demand: an app allow/block list, artwork on/off, which side th
 
 Run with `/ponytail-review` on this proposal. Applied:
 
-1. **One setting, not three.** `expand_on_hover` had no defined behaviour when off (the panel could never open), and `panel_opacity` duplicated `appearance.window_opacity`. Removed both.
+1. **One setting, not three.** `expand_on_hover` had no defined behaviour when off (the panel could never open), and `panel_opacity` duplicated `appearance.window_opacity`. Removed both. (Phase 6b brought a separate `media_opacity` back: the user asked for it.)
 2. **Desktop mode only** stated explicitly, so no second (egui) implementation gets started.
 3. **No "most recent session"** fallback: GSMTC has no last-active time, and tracking one is bookkeeping for a rare case.
 4. **No tray menu switch** for privacy: the Settings switch already does it.
@@ -617,3 +617,43 @@ to the worker (`MediaWorker::send`). The worker calls the session's `Try…Async
 - **Redraw cost while dragging:** one panel redraw per mouse move that changes the fraction.
 - **A hung player:** a command waits for the app's answer on the worker thread. An app that
   never answers stalls media updates. Quitting still works (the shutdown wait is bounded).
+
+## 17. Phase 6b results: the panel redesign
+
+From the user's feedback on the Phase 5 panel: "a more rounded box, a bit narrower in the
+y axis and each element having its own border", plus readable colours and a separate opacity.
+
+**What changed:**
+
+- **Shape:** 320 × 156 DIPs (was 184), corner radius 20 (was 12), padding 12 (was 16).
+  The cover's radius is nested: 20 − 12 = 8.
+- **Borders:** the cover and each button get their own hairline outline, the text
+  colour at 18%. The user chose this over cards around each group. The buttons are
+  outlined circles; a disabled one has a fainter ring and glyph.
+- **Slider row:** the times moved to the ends of the slider bar. That saved the
+  separate times row.
+- **Colours:** the panel no longer uses the clock's time and date colours. It picks
+  light text (#F2F2F2 / #A6A6A6) on a dark background and dark text on a light one
+  (`desktop::panel_text`). Before, a purple and dark-grey clock left the panel unreadable.
+- **Opacity:** a new `appearance.media_opacity` (default 0.9, the old effective value),
+  set in Settings → Appearance → "Media panel".
+  - The Background colour button now works in desktop mode too, because it fills the panel.
+  - The background *opacity* still applies only in window mode.
+
+**Verified on Windows 11 build 26300**, using the user's purple (#65527D) and grey (#404040) clock colours:
+
+| Check | Result |
+|---|---|
+| Panel look | ✅ Rounder, shorter; outlined cover and round buttons; times at the bar's ends |
+| Text on a purple / grey clock | ✅ White title, grey artist and app; readable |
+| Click targets after the move | ✅ Next and previous on Spotify changed track and back; pause worked |
+| Tests | ✅ 143 pass (+1: panel colours ignore the clock's and follow `media_opacity`); clippy clean |
+
+**Not checked yet:**
+
+- **The opacity slider on screen:** the unit test checks the background alpha.
+- **A light Background colour on screen:** the unit test checks that dark text is chosen.
+- **Very low `media_opacity` over a bright wallpaper:** the text colour follows the
+  Background colour, not the wallpaper, so light text on a nearly clear panel over a bright
+  wallpaper can be hard to read. That is the user's setting to choose.
+- **Hover highlights on the buttons:** not built, because nobody asked for them.

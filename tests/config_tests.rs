@@ -84,6 +84,7 @@ fn file_is_readable_by_people() {
         "time_color = \"#FFFFFF\"",
         "window_opacity = 0.9",
         "date_opacity = 0.75",
+        "media_opacity = 0.9",
         "horizontal_align = \"center\"",
     ] {
         assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
