@@ -528,3 +528,50 @@ would have been reconnected in a tight loop. Every failure now waits before retr
 
 **Seen in testing:** Windows accepted a play command for Spotify, but Spotify stayed
 paused until it was started in the app. Chronos showed what Spotify reported.
+
+## 15. Phase 5 results: album art
+
+- **Decoding:** the worker reads the track's thumbnail (at most 4 MB) and decodes it
+  with WIC, Windows' built-in image decoder (`media_art.rs`). That covers PNG, JPEG and
+  the rest with no image crate, and nothing is decoded on the UI thread.
+- **Size:** the image is scaled so its shorter side is at most 192 px, which is enough
+  for the 64-DIP tile at 300% scaling. A square cover takes about 150 KB.
+- **Caching:** each app's current cover is kept, keyed by app, title and artist, so a
+  track is decoded once. Only successes are kept, so a cover that arrives after the
+  title is still picked up on the next update.
+- **Drawing:** the cover fills the rounded tile and is cropped to a square from the
+  centre, so a wide video thumbnail doesn't stretch. With no cover, the placeholder
+  tile and note stay.
+
+**App icons were tried and dropped.** Getting each app's real icon and name from the
+Windows shell worked, but it loaded enough of the shell to cost 8 MB. Measured back to
+back over 90 s, with Spotify playing and the panel closed (private memory):
+
+| Build | Private memory | vs. no media |
+|---|---|---|
+| v0.1.0, no media | 9.3 MB | — |
+| Shell icons and names | 20.5 MB | +11.2 MB |
+| WinRT app logos (Store apps only) | 16.9 MB | +7.6 MB |
+| **Shipped: note glyph, built-in names** | **11.1 MB** | **+1.8 MB** |
+
+The Phase 0 budget was +6 MB, and the user chose the glyph. The indicator keeps the
+music note for every app. App names come from a short built-in list of common players
+(`media::app_name`). Other apps are named from their id, for example `vlc.exe` → "vlc".
+
+**Verified on Windows 11 build 26300** with Spotify:
+
+| Check | Result |
+|---|---|
+| Cover shown | ✅ The album cover filled the tile with rounded corners |
+| Track change | ✅ The next track's cover replaced it |
+| No cover | ⚪ Not seen: every Spotify track had a cover. That path draws the Phase 4 placeholder, unchanged |
+| CPU, panel closed | ✅ 0.57% average, about the same as without media |
+| Tests | ✅ 139 pass (+2: decode sizes, and a real PNG decoded through WIC); clippy clean |
+
+**Not checked yet:**
+
+- whether any player updates the cover *after* the title. If one does, the old
+  cover could be cached under the new track until the next track. Fix if seen: key the
+  cache by a hash of the image bytes instead of the title;
+- covers from browsers (YouTube thumbnails in Edge), Phase 7 covers the multi-player
+  tests.

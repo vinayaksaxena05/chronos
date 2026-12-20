@@ -15,6 +15,7 @@
 
 use std::cell::Cell;
 use std::mem::size_of;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ::windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -31,6 +32,8 @@ use ::windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_EX_NOACTIVATE, WS_VISIBLE,
 };
 use ::windows::core::{Result, w};
+
+use chronos::media::Artwork;
 
 use super::desktop_window::{MEDIA_COLLAPSE_TIMER, MEDIA_EXPAND_TIMER, PixelRect, on_timer};
 
@@ -79,6 +82,8 @@ pub struct MediaPanel {
     pub app: String,
     /// Position and duration, when both are known.
     pub progress: Option<(Duration, Duration)>,
+    /// The track's artwork; a placeholder tile when `None`.
+    pub artwork: Option<Arc<Artwork>>,
     pub playing: bool,
     /// Font family and weight for the panel's text (the date's).
     pub family: String,

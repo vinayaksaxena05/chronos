@@ -33,18 +33,18 @@ use ::windows::Foundation::{DateTime, TimeSpan, TypedEventHandler};
 use ::windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as Manager,
+    GlobalSystemMediaTransportControlsSessionMediaProperties as Properties,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
-use ::windows::Win32::System::Com::{
-    COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
-};
-use ::windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY};
+use ::windows::Storage::Streams::DataReader;
+use ::windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use ::windows::core::HSTRING;
 
 use chronos::media::{
-    Controls, MediaSession, MediaSnapshot, PlaybackState, Timeline, fallback_app_name,
+    Artwork, Controls, MediaSession, MediaSnapshot, PlaybackState, Timeline, app_name,
 };
 
+use super::media_art::{Decoder, MAX_BYTES};
 use super::tray::post_media_update;
 
 /// How long the worker waits for a burst of events to end before reading.
@@ -88,16 +88,19 @@ impl MediaWorker {
             latest: Mutex::new(None),
             wake_pending: AtomicBool::new(false),
         });
-        let worker = Worker {
-            messages: messages.clone(),
-            inbox,
-            shared: Arc::clone(&shared),
-            names: HashMap::new(),
-            published: None,
-        };
+        let (sender, thread_shared) = (messages.clone(), Arc::clone(&shared));
         let spawned = std::thread::Builder::new()
             .name("chronos-media".to_owned())
             .spawn(move || {
+                // Built on its own thread: the COM objects it holds can't move.
+                let worker = Worker {
+                    messages: sender,
+                    inbox,
+                    shared: thread_shared,
+                    art: HashMap::new(),
+                    decoder: None,
+                    published: None,
+                };
                 worker.run();
                 let _ = finished.send(());
             });
@@ -164,8 +167,11 @@ struct Worker {
     messages: Sender<Message>,
     inbox: Receiver<Message>,
     shared: Arc<Shared>,
-    /// Display names by app id, looked up once each.
-    names: HashMap<String, String>,
+    /// The decoded artwork of each app's current track. Only successes are
+    /// kept, so art that arrives after the track change is still picked up.
+    art: HashMap<String, Arc<Artwork>>,
+    /// Decodes images; created on this thread once COM has started.
+    decoder: Option<Decoder>,
     /// The last snapshot handed to the UI, to skip repeats.
     published: Option<MediaSnapshot>,
 }
@@ -178,6 +184,7 @@ impl Worker {
             log::warn!("media integration is off: COM didn't start ({com:?})");
             return;
         }
+        self.decoder = Decoder::new();
         let mut retry = FIRST_RETRY;
         loop {
             let problem = match self.connect() {
@@ -294,11 +301,7 @@ impl Worker {
 
     fn read_session(&mut self, session: &Session) -> Option<MediaSession> {
         let app_id = session.SourceAppUserModelId().ok()?.to_string();
-        let app_name = self
-            .names
-            .entry(app_id.clone())
-            .or_insert_with(|| display_name(&app_id))
-            .clone();
+        let app_name = app_name(&app_id);
         let properties = session
             .TryGetMediaPropertiesAsync()
             .and_then(|operation| operation.join())
@@ -335,15 +338,43 @@ impl Worker {
                 rate,
             })
         });
+        let title = properties.as_ref().and_then(|p| text(p.Title()));
+        let artist = properties.as_ref().and_then(|p| text(p.Artist()));
+        let artwork = properties
+            .as_ref()
+            .and_then(|p| self.artwork(&app_id, title.as_deref(), artist.as_deref(), p));
         Some(MediaSession {
             app_id,
             app_name,
-            title: properties.as_ref().and_then(|p| text(p.Title())),
-            artist: properties.as_ref().and_then(|p| text(p.Artist())),
+            title,
+            artist,
             state,
             controls,
             timeline,
+            artwork,
         })
+    }
+
+    /// The track's artwork, decoded once per track and app.
+    fn artwork(
+        &mut self,
+        app_id: &str,
+        title: Option<&str>,
+        artist: Option<&str>,
+        properties: &Properties,
+    ) -> Option<Arc<Artwork>> {
+        let key = format!(
+            "{app_id}\u{1f}{}\u{1f}{}",
+            title.unwrap_or_default(),
+            artist.unwrap_or_default()
+        );
+        if let Some(cached) = self.art.get(app_id).filter(|art| art.key == key) {
+            return Some(Arc::clone(cached));
+        }
+        let bytes = thumbnail_bytes(properties)?;
+        let art = Arc::new(self.decoder.as_ref()?.image(&bytes, key)?);
+        self.art.insert(app_id.to_owned(), Arc::clone(&art));
+        Some(art)
     }
 
     /// Hands `snapshot` to the UI, unless it's the same as the last one.
@@ -448,25 +479,28 @@ fn system_time(time: DateTime) -> SystemTime {
         .unwrap_or(UNIX_EPOCH)
 }
 
-/// The app's name from the shell (`shell:AppsFolder\<id>` knows packaged apps
-/// and Edge/Chrome); otherwise a name made from the id.
-fn display_name(app_id: &str) -> String {
-    let path = HSTRING::from(format!("shell:AppsFolder\\{app_id}"));
-    // SAFETY: a shell lookup on this COM thread; the returned string is
-    // copied, then freed.
-    let found = unsafe {
-        SHCreateItemFromParsingName::<_, _, IShellItem>(&path, None)
-            .and_then(|item| item.GetDisplayName(SIGDN_NORMALDISPLAY))
-            .map(|name| {
-                let text = name.to_string().unwrap_or_default();
-                CoTaskMemFree(Some(name.0 as _));
-                text
-            })
-    };
-    found
-        .ok()
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| fallback_app_name(app_id))
+/// The thumbnail's bytes, if the app gives one of a sensible size.
+fn thumbnail_bytes(properties: &Properties) -> Option<Vec<u8>> {
+    let stream = properties
+        .Thumbnail()
+        .ok()?
+        .OpenReadAsync()
+        .ok()?
+        .join()
+        .ok()?;
+    let size = stream.Size().ok()?;
+    if size == 0 || size > MAX_BYTES {
+        return None;
+    }
+    let reader = DataReader::CreateDataReader(&stream).ok()?;
+    let loaded = reader
+        .LoadAsync(u32::try_from(size).ok()?)
+        .ok()?
+        .join()
+        .ok()?;
+    let mut bytes = vec![0u8; usize::try_from(loaded).ok()?];
+    reader.ReadBytes(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 #[cfg(test)]

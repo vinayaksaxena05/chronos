@@ -15,9 +15,12 @@
 
 use std::time::Duration;
 
-use ::windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
+use ::windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+};
 use ::windows::Win32::Graphics::Direct2D::{
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ROUNDED_RECT, ID2D1DeviceContext,
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    D2D1_ROUNDED_RECT, ID2D1Bitmap1, ID2D1DeviceContext,
 };
 use ::windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL,
@@ -27,8 +30,11 @@ use ::windows::Win32::Graphics::DirectWrite::{
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteFactory,
     IDWriteTextLayout,
 };
+use ::windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use ::windows::core::{HSTRING, Result};
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
+
+use chronos::media::Artwork;
 
 use super::media_window::MediaPanel;
 
@@ -120,15 +126,36 @@ pub(super) unsafe fn paint(
             None,
         );
 
-        // Artwork placeholder: a soft tile with a music note.
+        // Artwork: the track's cover filling the rounded tile (cropped like a
+        // cover, for wide video thumbnails), or a soft tile with a music note.
         let art = PAD * k;
-        fill(
-            rect(art, art, art + ART * k, art + ART * k),
-            ART_RADIUS * k,
-            faint(0.08),
-        )?;
-        let note = text.glyph(icon_font, MUSIC_NOTE, 24.0, ART)?;
-        draw(&note, art, art, faint(0.35))?;
+        let tile = rect(art, art, art + ART * k, art + ART * k);
+        match &panel.artwork {
+            Some(artwork) => {
+                let image = bitmap(context, artwork)?;
+                let brush = context.CreateBitmapBrush(&image, None, None)?;
+                let side = ART * k;
+                let scale = side / artwork.width.min(artwork.height).max(1) as f32;
+                let (w, h) = (artwork.width as f32 * scale, artwork.height as f32 * scale);
+                brush.SetTransform(
+                    &(Matrix3x2::scale(scale, scale)
+                        * Matrix3x2::translation(art + (side - w) / 2.0, art + (side - h) / 2.0)),
+                );
+                context.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: tile,
+                        radiusX: ART_RADIUS * k,
+                        radiusY: ART_RADIUS * k,
+                    },
+                    &brush,
+                );
+            }
+            None => {
+                fill(tile, ART_RADIUS * k, faint(0.08))?;
+                let note = text.glyph(icon_font, MUSIC_NOTE, 24.0, ART)?;
+                draw(&note, art, art, faint(0.35))?;
+            }
+        }
 
         // Title, artist, app: one line each, cut with an ellipsis.
         let text_width = SIZE.0 - TEXT_X - PAD;
@@ -207,6 +234,38 @@ pub(super) unsafe fn paint(
         }
     }
     Ok(())
+}
+
+/// A Direct2D bitmap of `artwork`, at 96 DPI so one pixel is one DIP.
+///
+/// # Safety
+/// The context must be usable (any time between its creation and release).
+pub(super) unsafe fn bitmap(
+    context: &ID2D1DeviceContext,
+    artwork: &Artwork,
+) -> Result<ID2D1Bitmap1> {
+    // SAFETY: the pixels are width × height × 4 bytes of premultiplied BGRA
+    // (from WIC) and are copied by Direct2D.
+    unsafe {
+        context.CreateBitmap(
+            D2D_SIZE_U {
+                width: artwork.width,
+                height: artwork.height,
+            },
+            Some(artwork.pixels.as_ptr().cast()),
+            artwork.width * 4,
+            &D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            },
+        )
+    }
 }
 
 /// Text layouts at the panel's scale.

@@ -3,6 +3,7 @@
 
 mod desktop_host;
 mod desktop_window;
+mod media_art;
 mod media_panel;
 mod media_window;
 mod media_worker;

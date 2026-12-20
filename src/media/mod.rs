@@ -8,6 +8,8 @@
 //! just after resuming, so a missing or non-positive rate counts as 1.0 while
 //! playing; and Windows' own "current session" flips, so Chronos chooses.
 
+use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 /// A session's playback state.
@@ -42,19 +44,44 @@ pub struct Timeline {
     pub rate: Option<f64>,
 }
 
+/// A small decoded image (album art): premultiplied BGRA
+/// pixels, rows top to bottom. Two images are the same when their `key`s
+/// are, so comparing snapshots never compares pixels.
+pub struct Artwork {
+    /// What the image is of, e.g. the app id and the track.
+    pub key: String,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+impl PartialEq for Artwork {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.width == other.width && self.height == other.height
+    }
+}
+
+impl fmt::Debug for Artwork {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Artwork({:?}, {}x{})", self.key, self.width, self.height)
+    }
+}
+
 /// One app's media session.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaSession {
     /// Windows' identifier for the app: an AppUserModelID (`MSEdge`,
     /// `SpotifyAB.SpotifyMusic_…!Spotify`) or an exe name (`Spotify.exe`).
     pub app_id: String,
-    /// The app's display name, or a cleaned-up `app_id`.
+    /// The app's name for display (see `app_name`).
     pub app_name: String,
     pub title: Option<String>,
     pub artist: Option<String>,
     pub state: PlaybackState,
     pub controls: Controls,
     pub timeline: Option<Timeline>,
+    /// The track's artwork, decoded; `None` when the app gives none.
+    pub artwork: Option<Arc<Artwork>>,
 }
 
 /// Everything the media worker knows, published as one value.
@@ -133,9 +160,33 @@ pub fn choose(snapshot: &MediaSnapshot, keep: Option<&str>) -> Option<usize> {
         .or_else(|| (!sessions.is_empty()).then_some(0))
 }
 
-/// A readable name from an app id the shell couldn't name: `Spotify.exe` →
-/// "Spotify", `Vendor.App_hash!Entry` → "Entry".
-pub fn fallback_app_name(app_id: &str) -> String {
+/// A readable name for an app id: known players by name, anything else from
+/// the id itself (`vlc.exe` → "vlc", `Vendor.App_hash!Entry` → "Entry").
+///
+/// Asking Windows' shell for every app's real name and icon cost 8 MB of
+/// memory (measured in Phase 5), so the common players are listed here.
+pub fn app_name(app_id: &str) -> String {
+    let lower = app_id.to_lowercase();
+    let known = [
+        ("spotify", "Spotify"),
+        ("msedge", "Microsoft Edge"),
+        ("chrome", "Google Chrome"),
+        ("firefox", "Firefox"),
+        // Firefox's id in a default install.
+        ("308046b0af4a39cb", "Firefox"),
+        ("brave", "Brave"),
+        ("opera", "Opera"),
+        ("vlc", "VLC"),
+        ("zunemusic", "Media Player"),
+        ("zunevideo", "Movies & TV"),
+        ("applemusic", "Apple Music"),
+        ("itunes", "iTunes"),
+        ("foobar2000", "foobar2000"),
+        ("musicbee", "MusicBee"),
+    ];
+    if let Some((_, name)) = known.iter().find(|(part, _)| lower.contains(part)) {
+        return (*name).to_owned();
+    }
     let name = app_id.rsplit('!').next().unwrap_or(app_id);
     let name = name.strip_suffix(".exe").unwrap_or(name);
     if name.is_empty() {
@@ -158,6 +209,7 @@ mod tests {
             state,
             controls: Controls::default(),
             timeline: None,
+            artwork: None,
         }
     }
 
@@ -282,10 +334,22 @@ mod tests {
 
     #[test]
     fn app_names_from_ids() {
-        assert_eq!(fallback_app_name("Spotify.exe"), "Spotify");
-        assert_eq!(fallback_app_name("vlc.exe"), "vlc");
-        assert_eq!(fallback_app_name("Vendor.App_hash!Player"), "Player");
-        assert_eq!(fallback_app_name("MSEdge"), "MSEdge");
-        assert_eq!(fallback_app_name(""), "");
+        // Ids seen in Phase 3, and the usual players.
+        assert_eq!(
+            app_name("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"),
+            "Spotify"
+        );
+        assert_eq!(app_name("Spotify.exe"), "Spotify");
+        assert_eq!(app_name("MSEdge"), "Microsoft Edge");
+        assert_eq!(app_name("Chrome"), "Google Chrome");
+        assert_eq!(app_name("308046B0AF4A39CB"), "Firefox");
+        assert_eq!(
+            app_name("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"),
+            "Media Player"
+        );
+        // Unknown apps: from the id.
+        assert_eq!(app_name("someplayer.exe"), "someplayer");
+        assert_eq!(app_name("Vendor.App_hash!Player"), "Player");
+        assert_eq!(app_name(""), "");
     }
 }

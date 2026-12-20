@@ -685,6 +685,7 @@ fn media_panel(
         artist: session.display_artist().map(str::to_owned),
         app: session.app_name.clone(),
         progress,
+        artwork: session.artwork.clone(),
         playing: session.state == PlaybackState::Playing,
         family: t.date_font.clone(),
         weight: t.date_weight,
@@ -914,6 +915,7 @@ mod tests {
             state: PlaybackState::Playing,
             controls: media::Controls::default(),
             timeline: None,
+            artwork: None,
         };
         media_panel(settings, &session, None)
     }
