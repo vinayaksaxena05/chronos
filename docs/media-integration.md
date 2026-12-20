@@ -465,3 +465,66 @@ failure end the worker.
 - Chrome and Firefox (not installed or not running).
 - VLC and Windows Media Player.
 - Windows 10.
+
+## 14. Phase 4 results: the media worker
+
+**Built:**
+
+- **`src/media/mod.rs` (new, library):** the plain model (`MediaSnapshot`,
+  `MediaSession`, `PlaybackState`, `Controls`, `Timeline`) and three pure rules, all
+  unit-tested:
+  - **Which session to show (`choose`):** the one shown before while it plays, else the
+    first playing, else the one shown before, else Windows' current, else the first.
+    Chronos never hops between two playing apps.
+  - **Where playback is now (`progress_at`):** counts forward from the last report at
+    the playback rate while playing. A missing or zero rate counts as 1.0. It stops at
+    the end, and a clock that went backwards doesn't move it back.
+  - **Text fallbacks:** no title → the app's name; empty artist → no artist line; an app
+    the shell can't name → a name made from its ID (`Spotify.exe` → "Spotify").
+- **`src/platform/windows/media_worker.rs` (new):** one thread, in the multithreaded
+  COM apartment, owns every GSMTC object.
+  - **Events:** handlers only send a message to it. It waits for 100 ms of quiet (at
+    most 500 ms), rebuilds subscriptions when sessions come or go, reads everything once,
+    and publishes a snapshot only when it differs from the last.
+  - **Reads:** every read is fallible; a failed field is just missing. If the service is
+    unavailable or stops answering, it publishes "no sessions" and retries after 1 s,
+    doubling to 60 s.
+  - **No panics:** `unwrap`, `expect`, indexing and `panic` are denied by lint in this
+    module, because release builds abort on panic.
+  - **Shutdown:** it removes every subscription. Quitting waits at most 500 ms for it.
+- **Waking the clock:** the latest snapshot sits in one slot, with a flag so at most one
+  wake-up is queued. The worker posts `WM_APP + 2` to the tray window, which becomes
+  `ShellCommand::MediaChanged`; desktop mode and Settings both handle it.
+- **`desktop.rs`:**
+  - **Showing the note:** it appears only while a session exists (the
+    `CHRONOS_MEDIA_MOCK` placeholder is gone), and the panel shows the chosen session's
+    title, artist, app name and state.
+  - **Progress:** it's updated only while the panel is open, so a closed panel is never
+    redrawn. While open, a 1-second tick moves it in whole seconds (at most one redraw a
+    second; none while paused).
+
+**Verified on Windows 11 build 26300**, with the test clock started from the user's
+terminal (Claude Code's own shell can't see media sessions, §13):
+
+| Check | Result |
+|---|---|
+| Note appears only with a real session | ✅ The media window was created when Spotify's session existed, with no placeholder |
+| Panel shows real data | ✅ Spotify's title, artist (including non-ASCII letters), "Spotify", 0:48 / 3:24 |
+| Paused state | ✅ Play icon and a still position while Spotify was paused |
+| Position counts forward while playing | ✅ 1:04 → 1:08 over 4 s, with the pause icon showing |
+| Worker errors | ✅ None logged |
+| Quitting | ✅ Clean; the worker stopped within its 500 ms allowance |
+| Tests | ✅ 137 pass (+9: model and time conversions); clippy clean, including the worker's lint denials |
+
+**Found and fixed during review:** a service that connects but then fails every read
+would have been reconnected in a tight loop. Every failure now waits before retrying.
+
+**Not checked yet:**
+
+- the note disappearing when the last player closes (unit-tested in `choose`);
+- a player that hangs during a call;
+- Windows 10 versions before 1809;
+- two sessions from the same app (Phase 7).
+
+**Seen in testing:** Windows accepted a play command for Spotify, but Spotify stayed
+paused until it was started in the app. Chronos showed what Spotify reported.

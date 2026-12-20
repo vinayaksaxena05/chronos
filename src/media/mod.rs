@@ -1,0 +1,291 @@
+//! Media sessions as Chronos sees them: plain data published by the media
+//! worker, and the rules for choosing which session to show and where its
+//! playback is now. No Windows types, so all of it is unit-tested here.
+//!
+//! The rules come from real players (docs/media-integration.md §13): Edge
+//! reports no position while playing and Spotify only every ~4.5 s, so the
+//! position is extrapolated; Spotify reports no playback rate and Edge 0.0
+//! just after resuming, so a missing or non-positive rate counts as 1.0 while
+//! playing; and Windows' own "current session" flips, so Chronos chooses.
+
+use std::time::{Duration, SystemTime};
+
+/// A session's playback state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackState {
+    Playing,
+    Paused,
+    Stopped,
+    Changing,
+    Unknown,
+}
+
+/// Which commands the session's app accepts right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Controls {
+    pub play: bool,
+    pub pause: bool,
+    pub toggle: bool,
+    pub previous: bool,
+    pub next: bool,
+}
+
+/// Where playback was when the app last reported it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Timeline {
+    pub position: Duration,
+    /// The track's length; zero when unknown.
+    pub end: Duration,
+    /// When the app reported `position`.
+    pub updated: SystemTime,
+    /// Playback rate, when the app reports one.
+    pub rate: Option<f64>,
+}
+
+/// One app's media session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaSession {
+    /// Windows' identifier for the app: an AppUserModelID (`MSEdge`,
+    /// `SpotifyAB.SpotifyMusic_…!Spotify`) or an exe name (`Spotify.exe`).
+    pub app_id: String,
+    /// The app's display name, or a cleaned-up `app_id`.
+    pub app_name: String,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub state: PlaybackState,
+    pub controls: Controls,
+    pub timeline: Option<Timeline>,
+}
+
+/// Everything the media worker knows, published as one value.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MediaSnapshot {
+    pub sessions: Vec<MediaSession>,
+    /// The app id of Windows' current session, if any.
+    pub current: Option<String>,
+}
+
+impl MediaSession {
+    /// The title to show: the track's, or the app's name when it gave none.
+    pub fn display_title(&self) -> &str {
+        self.title
+            .as_deref()
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or(&self.app_name)
+    }
+
+    /// The artist, when the app gave a non-empty one.
+    pub fn display_artist(&self) -> Option<&str> {
+        self.artist
+            .as_deref()
+            .filter(|artist| !artist.trim().is_empty())
+    }
+
+    /// Position and length at `now`; `None` when the length is unknown. While
+    /// playing, the position moves on from the last report at the playback
+    /// rate. It never passes the end, and a clock that went backwards
+    /// doesn't move it back.
+    pub fn progress_at(&self, now: SystemTime) -> Option<(Duration, Duration)> {
+        let timeline = self.timeline?;
+        if timeline.end.is_zero() {
+            return None;
+        }
+        let mut position = timeline.position;
+        if self.state == PlaybackState::Playing {
+            let rate = timeline
+                .rate
+                .filter(|rate| rate.is_finite() && *rate > 0.0)
+                .unwrap_or(1.0);
+            let elapsed = now.duration_since(timeline.updated).unwrap_or_default();
+            let moved =
+                Duration::try_from_secs_f64(elapsed.as_secs_f64() * rate).unwrap_or_default();
+            position = position.saturating_add(moved);
+        }
+        Some((position.min(timeline.end), timeline.end))
+    }
+}
+
+/// The index of the session to show, without flipping between apps:
+///
+/// 1. the one shown before (`keep`), while it's playing;
+/// 2. otherwise the first playing session;
+/// 3. otherwise the one shown before, while it exists;
+/// 4. otherwise Windows' current session;
+/// 5. otherwise the first.
+pub fn choose(snapshot: &MediaSnapshot, keep: Option<&str>) -> Option<usize> {
+    let sessions = &snapshot.sessions;
+    let position =
+        |id: Option<&str>| id.and_then(|id| sessions.iter().position(|s| s.app_id == id));
+    let playing = |index: &usize| {
+        sessions
+            .get(*index)
+            .is_some_and(|s| s.state == PlaybackState::Playing)
+    };
+    position(keep)
+        .filter(playing)
+        .or_else(|| {
+            sessions
+                .iter()
+                .position(|s| s.state == PlaybackState::Playing)
+        })
+        .or_else(|| position(keep))
+        .or_else(|| position(snapshot.current.as_deref()))
+        .or_else(|| (!sessions.is_empty()).then_some(0))
+}
+
+/// A readable name from an app id the shell couldn't name: `Spotify.exe` →
+/// "Spotify", `Vendor.App_hash!Entry` → "Entry".
+pub fn fallback_app_name(app_id: &str) -> String {
+    let name = app_id.rsplit('!').next().unwrap_or(app_id);
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    if name.is_empty() {
+        app_id.to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(app_id: &str, state: PlaybackState) -> MediaSession {
+        MediaSession {
+            app_id: app_id.to_owned(),
+            app_name: app_id.to_owned(),
+            title: None,
+            artist: None,
+            state,
+            controls: Controls::default(),
+            timeline: None,
+        }
+    }
+
+    fn snapshot(sessions: Vec<MediaSession>, current: Option<&str>) -> MediaSnapshot {
+        MediaSnapshot {
+            sessions,
+            current: current.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn keeps_the_shown_session_while_it_plays() {
+        let both = snapshot(
+            vec![
+                session("Spotify", PlaybackState::Playing),
+                session("MSEdge", PlaybackState::Playing),
+            ],
+            Some("Spotify"),
+        );
+        assert_eq!(choose(&both, Some("MSEdge")), Some(1));
+        assert_eq!(choose(&both, None), Some(0));
+    }
+
+    #[test]
+    fn moves_to_a_playing_session_when_the_shown_one_pauses() {
+        let snap = snapshot(
+            vec![
+                session("Spotify", PlaybackState::Paused),
+                session("MSEdge", PlaybackState::Playing),
+            ],
+            Some("Spotify"),
+        );
+        assert_eq!(choose(&snap, Some("Spotify")), Some(1));
+    }
+
+    #[test]
+    fn with_nothing_playing_keeps_the_shown_then_windows_then_first() {
+        let paused = snapshot(
+            vec![
+                session("Spotify", PlaybackState::Paused),
+                session("MSEdge", PlaybackState::Paused),
+            ],
+            Some("MSEdge"),
+        );
+        assert_eq!(choose(&paused, Some("Spotify")), Some(0));
+        assert_eq!(choose(&paused, Some("gone")), Some(1));
+        assert_eq!(
+            choose(&snapshot(paused.sessions.clone(), None), None),
+            Some(0)
+        );
+        assert_eq!(choose(&MediaSnapshot::default(), Some("Spotify")), None);
+    }
+
+    fn timed(state: PlaybackState, rate: Option<f64>, now: SystemTime) -> MediaSession {
+        MediaSession {
+            timeline: Some(Timeline {
+                position: Duration::from_secs(100),
+                end: Duration::from_secs(200),
+                updated: now - Duration::from_secs(10),
+                rate,
+            }),
+            ..session("app", state)
+        }
+    }
+
+    #[test]
+    fn playing_position_moves_on_from_the_last_report() {
+        let now = SystemTime::now();
+        let secs = |s: MediaSession| s.progress_at(now).map(|(p, _)| p.as_secs_f64().round());
+        // Spotify gives no rate; Edge gives 0.0 just after resuming: both 1.0.
+        assert_eq!(secs(timed(PlaybackState::Playing, None, now)), Some(110.0));
+        assert_eq!(
+            secs(timed(PlaybackState::Playing, Some(0.0), now)),
+            Some(110.0)
+        );
+        assert_eq!(
+            secs(timed(PlaybackState::Playing, Some(1.5), now)),
+            Some(115.0)
+        );
+        assert_eq!(
+            secs(timed(PlaybackState::Paused, Some(1.0), now)),
+            Some(100.0)
+        );
+    }
+
+    #[test]
+    fn position_stays_within_the_track() {
+        let now = SystemTime::now();
+        let mut long_ago = timed(PlaybackState::Playing, None, now);
+        if let Some(t) = &mut long_ago.timeline {
+            t.updated = now - Duration::from_secs(3600);
+        }
+        assert_eq!(
+            long_ago.progress_at(now),
+            Some((Duration::from_secs(200), Duration::from_secs(200)))
+        );
+        // A clock that went backwards doesn't move it.
+        let mut future = timed(PlaybackState::Playing, None, now);
+        if let Some(t) = &mut future.timeline {
+            t.updated = now + Duration::from_secs(60);
+        }
+        assert_eq!(future.progress_at(now).map(|(p, _)| p.as_secs()), Some(100));
+        // Unknown length: no progress at all.
+        let mut endless = timed(PlaybackState::Playing, None, now);
+        if let Some(t) = &mut endless.timeline {
+            t.end = Duration::ZERO;
+        }
+        assert_eq!(endless.progress_at(now), None);
+    }
+
+    #[test]
+    fn missing_text_falls_back_to_the_app() {
+        let mut spotify = session("Spotify.exe", PlaybackState::Playing);
+        spotify.app_name = "Spotify".to_owned();
+        assert_eq!(spotify.display_title(), "Spotify");
+        spotify.title = Some("   ".to_owned());
+        assert_eq!(spotify.display_title(), "Spotify");
+        spotify.title = Some("Song".to_owned());
+        assert_eq!(spotify.display_title(), "Song");
+        assert_eq!(spotify.display_artist(), None);
+    }
+
+    #[test]
+    fn app_names_from_ids() {
+        assert_eq!(fallback_app_name("Spotify.exe"), "Spotify");
+        assert_eq!(fallback_app_name("vlc.exe"), "vlc");
+        assert_eq!(fallback_app_name("Vendor.App_hash!Player"), "Player");
+        assert_eq!(fallback_app_name("MSEdge"), "MSEdge");
+        assert_eq!(fallback_app_name(""), "");
+    }
+}

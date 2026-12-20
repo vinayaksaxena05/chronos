@@ -5,5 +5,6 @@
 //! renderer and Windows integration live in the binary crate (`main.rs`).
 
 pub mod clock;
+pub mod media;
 pub mod settings;
 pub mod utils;

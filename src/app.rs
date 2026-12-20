@@ -348,7 +348,8 @@ impl<'a> ChronosApp<'a> {
                 // the clock afresh and reschedules the next one.
                 ShellCommand::Reposition
                 | ShellCommand::ReattachDesktop
-                | ShellCommand::TimeChanged => {}
+                | ShellCommand::TimeChanged
+                | ShellCommand::MediaChanged => {}
                 ShellCommand::Quit => {
                     ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
                 }

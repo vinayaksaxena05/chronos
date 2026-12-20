@@ -47,6 +47,8 @@ use super::window::QUIT_TARGET;
 
 /// Message the tray icon sends to the hidden window.
 const TRAY_CALLBACK: u32 = WM_APP + 1;
+/// Posted by the media worker when a new snapshot is ready.
+const MEDIA_UPDATE: u32 = WM_APP + 2;
 const TRAY_ICON_ID: u32 = 1;
 const HOTKEY_ID: i32 = 1;
 /// Timer on the tray window that asks the app to re-attach the desktop clock.
@@ -252,6 +254,24 @@ impl Drop for Shell {
     }
 }
 
+/// Tells the app a new media snapshot is ready. Safe from any thread: it only
+/// posts a message to the current tray window (which changes when Chronos
+/// switches between desktop and window mode).
+pub(super) fn post_media_update() {
+    let tray = QUIT_TARGET.load(Ordering::SeqCst);
+    if tray != 0 {
+        // SAFETY: posting to our own window; fails harmlessly if it's gone.
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(tray as *mut _)),
+                MEDIA_UPDATE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
     msg: u32,
@@ -298,6 +318,10 @@ unsafe extern "system" fn window_proc(
             log::info!("resumed from sleep; redrawing the clock");
             shared.push(ShellCommand::TimeChanged);
             LRESULT(1)
+        }
+        MEDIA_UPDATE => {
+            shared.push(ShellCommand::MediaChanged);
+            LRESULT(0)
         }
         WM_TIMER if wparam.0 == REATTACH_TIMER => {
             // SAFETY: our own one-shot timer.

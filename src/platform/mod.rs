@@ -20,8 +20,8 @@ mod windows;
 
 #[cfg(windows)]
 pub use self::windows::{
-    DesktopClock, MEDIA_PANEL_SIZE, MediaIndicator, MediaPanel, Monitor, PixelRect, Shell,
-    guard_hidden_window_against_close, init_dpi_awareness, monitors, set_launch_at_startup,
+    DesktopClock, MEDIA_PANEL_SIZE, MediaIndicator, MediaPanel, MediaWorker, Monitor, PixelRect,
+    Shell, guard_hidden_window_against_close, init_dpi_awareness, monitors, set_launch_at_startup,
     startup_state, window_is_reachable,
 };
 
@@ -39,6 +39,8 @@ pub enum ShellCommand {
     /// The computer woke from sleep, or the system time or time zone changed:
     /// the next clock update was scheduled under the old time, so redraw now.
     TimeChanged,
+    /// The media worker published a new snapshot.
+    MediaChanged,
     /// The tray menu's Quit, or Windows asking the app to close (e.g.
     /// `taskkill` without `/F`).
     Quit,

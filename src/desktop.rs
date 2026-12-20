@@ -10,9 +10,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use chronos::clock::{self, ClockData, ClockEngine};
+use chronos::media::{self, MediaSession, MediaSnapshot, PlaybackState};
 use chronos::settings::{
     self as config, Area, ConfigStore, DesktopSettings, DockPosition, Rgb, SAVE_DELAY, Settings,
 };
@@ -22,7 +23,7 @@ use eframe::egui;
 use crate::app::Startup;
 use crate::platform::{
     self, DesktopClock, DesktopEvent, DesktopScene, MEDIA_PANEL_SIZE, MediaIndicator, MediaPanel,
-    MenuState, Monitor, PixelRect, Shell, ShellCommand, StartupState, TextStyle,
+    MediaWorker, MenuState, Monitor, PixelRect, Shell, ShellCommand, StartupState, TextStyle,
 };
 use crate::renderer::font_manager::FontManager;
 use crate::ui::behaviour_panel::BehaviourInfo;
@@ -65,10 +66,15 @@ struct DesktopRuntime {
     reattach_due: bool,
     /// Wait before the next re-attach attempt; doubles up to `MAX_RETRY`.
     retry_delay: Duration,
-    /// Show the media indicator as if something were playing.
-    // shortcut: placeholder for Chronos Media Phase 1 (`CHRONOS_MEDIA_MOCK`); the
-    // media worker replaces it in Phase 4.
-    media_mock: bool,
+    /// The thread that owns Windows' media sessions; `None` if it couldn't start.
+    media: Option<MediaWorker>,
+    /// What the media worker last reported.
+    snapshot: MediaSnapshot,
+    /// The app id of the session on show, so Chronos doesn't hop between apps.
+    media_shown: Option<String>,
+    /// The panel's position and length as last shown. Only updated while the
+    /// panel is open, so a closed panel is never redrawn for a moving bar.
+    media_progress: Option<(Duration, Duration)>,
     /// Whether the media panel is open (the pointer rested on the indicator).
     media_expanded: bool,
 }
@@ -96,7 +102,13 @@ impl DesktopRuntime {
         if changed || force || moved {
             self.draw();
         }
-        self.clock.schedule_tick(self.engine.next_update_in(now));
+        let mut next = self.engine.next_update_in(now);
+        if self.media_expanded {
+            // The open panel's progress bar and times move once a second.
+            self.place_media_indicator();
+            next = next.min(Duration::from_secs(1));
+        }
+        self.clock.schedule_tick(next);
     }
 
     fn draw(&mut self) {
@@ -108,24 +120,47 @@ impl DesktopRuntime {
 
     /// Shows the media indicator beside the last line of text, or hides it.
     /// Cheap when nothing changed: the window only moves or redraws on change.
+    /// Shown only while a media session exists.
     fn place_media_indicator(&mut self) {
-        let wanted = self
-            .media_mock
-            .then(|| self.clock.text_line())
-            .flatten()
-            .and_then(|line| {
-                let monitors = platform::monitors();
-                let centre = (line.x + line.width / 2, line.y + line.height / 2);
-                let work = monitor_at(&monitors, centre)?.work;
-                Some(media_indicator(
-                    &self.settings,
-                    line,
-                    self.clock.dpi(),
-                    work,
-                    self.media_expanded,
-                ))
-            });
+        let session = media::choose(&self.snapshot, self.media_shown.as_deref())
+            .and_then(|index| self.snapshot.sessions.get(index))
+            .cloned();
+        self.media_shown = session.as_ref().map(|s| s.app_id.clone());
+        let Some(session) = session else {
+            self.media_expanded = false;
+            self.clock.set_media_indicator(None);
+            return;
+        };
+        if self.media_expanded {
+            // Whole seconds: the times show no more, and the panel is redrawn
+            // at most once a second.
+            self.media_progress = session
+                .progress_at(SystemTime::now())
+                .map(|(position, end)| (Duration::from_secs(position.as_secs()), end));
+        }
+        let panel = media_panel(&self.settings, &session, self.media_progress);
+        let wanted = self.clock.text_line().and_then(|line| {
+            let monitors = platform::monitors();
+            let centre = (line.x + line.width / 2, line.y + line.height / 2);
+            let work = monitor_at(&monitors, centre)?.work;
+            Some(media_indicator(
+                &self.settings,
+                line,
+                self.clock.dpi(),
+                work,
+                self.media_expanded,
+                panel,
+            ))
+        });
         self.clock.set_media_indicator(wanted);
+    }
+
+    /// Takes the media worker's newest snapshot and shows it.
+    fn media_changed(&mut self) {
+        if let Some(snapshot) = self.media.as_ref().and_then(MediaWorker::take) {
+            self.snapshot = snapshot;
+            self.place_media_indicator();
+        }
     }
 
     /// Opens or closes the media panel.
@@ -223,7 +258,10 @@ pub fn run(startup: Startup) -> Outcome {
         lost: None,
         reattach_due: false,
         retry_delay: FIRST_RETRY,
-        media_mock: std::env::var_os("CHRONOS_MEDIA_MOCK").is_some(),
+        media: MediaWorker::start(),
+        snapshot: MediaSnapshot::default(),
+        media_shown: None,
+        media_progress: None,
         media_expanded: false,
     }));
     install_handler(&runtime);
@@ -348,6 +386,7 @@ fn message_loop(runtime: &Rc<RefCell<DesktopRuntime>>, shell: &Shell) -> Outcome
                 ShellCommand::Reposition => toggle_reposition(runtime),
                 ShellCommand::ReattachDesktop => reattach(runtime, shell),
                 ShellCommand::TimeChanged => runtime.borrow_mut().tick(true),
+                ShellCommand::MediaChanged => runtime.borrow_mut().media_changed(),
                 ShellCommand::OpenSettings => match open_settings(runtime, shell, &mut ui_state) {
                     SettingsClosed::Normally => {}
                     SettingsClosed::Quit => return Outcome::Quit,
@@ -446,6 +485,7 @@ impl eframe::App for SettingsApp<'_> {
                 ShellCommand::Reposition => toggle_reposition(self.runtime),
                 ShellCommand::ReattachDesktop => reattach(self.runtime, self.shell),
                 ShellCommand::TimeChanged => self.runtime.borrow_mut().tick(true),
+                ShellCommand::MediaChanged => self.runtime.borrow_mut().media_changed(),
                 ShellCommand::ToggleAlwaysOnTop | ShellCommand::ToggleClickThrough => {}
             }
         }
@@ -567,6 +607,7 @@ fn media_indicator(
     dpi: f32,
     work: PixelRect,
     expanded: bool,
+    panel: MediaPanel,
 ) -> MediaIndicator {
     let unit = settings.typography.date_size * settings.layout.scale;
     let px = dpi / 96.0;
@@ -587,7 +628,6 @@ fn media_indicator(
         width: side,
         height: side,
     };
-    let panel = placeholder_panel(settings);
     let panel_size = (
         (MEDIA_PANEL_SIZE.0 * panel.scale * px).round() as i32,
         (MEDIA_PANEL_SIZE.1 * panel.scale * px).round() as i32,
@@ -630,20 +670,22 @@ fn panel_bounds(
 /// The date size the media panel's layout is designed at (its scale 1.0).
 const DESIGN_DATE_SIZE: f32 = 18.0;
 
-/// Placeholder panel content, styled from the clock's settings: the title and
+/// The panel for `session`, styled from the clock's settings: the title and
 /// controls in the time's colour, artist and app in the date's, on the
 /// background colour at the window opacity.
-// shortcut: placeholder track for Chronos Media Phase 2 (`CHRONOS_MEDIA_MOCK`);
-// real sessions replace it in Phase 4.
-fn placeholder_panel(settings: &Settings) -> MediaPanel {
+fn media_panel(
+    settings: &Settings,
+    session: &MediaSession,
+    progress: Option<(Duration, Duration)>,
+) -> MediaPanel {
     let t = &settings.typography;
     let a = &settings.appearance;
     MediaPanel {
-        title: "A placeholder track with a long title, to show trimming".to_owned(),
-        artist: Some("Chronos".to_owned()),
-        app: "Media Player".to_owned(),
-        progress: Some((Duration::from_secs(84), Duration::from_secs(238))),
-        playing: true,
+        title: session.display_title().to_owned(),
+        artist: session.display_artist().map(str::to_owned),
+        app: session.app_name.clone(),
+        progress,
+        playing: session.state == PlaybackState::Playing,
         family: t.date_font.clone(),
         weight: t.date_weight,
         text_rgba: rgba(a.time_color, 1.0),
@@ -863,6 +905,28 @@ mod tests {
         );
     }
 
+    fn sample_panel(settings: &Settings) -> MediaPanel {
+        let session = MediaSession {
+            app_id: "Spotify.exe".to_owned(),
+            app_name: "Spotify".to_owned(),
+            title: None,
+            artist: Some("Artist".to_owned()),
+            state: PlaybackState::Playing,
+            controls: media::Controls::default(),
+            timeline: None,
+        };
+        media_panel(settings, &session, None)
+    }
+
+    #[test]
+    fn panel_shows_the_app_name_when_the_track_has_no_title() {
+        let panel = sample_panel(&Settings::default());
+        assert_eq!(panel.title, "Spotify");
+        assert_eq!(panel.app, "Spotify");
+        assert_eq!(panel.artist.as_deref(), Some("Artist"));
+        assert!(panel.playing);
+    }
+
     const WORK: PixelRect = PixelRect {
         x: 0,
         y: 0,
@@ -879,7 +943,8 @@ mod tests {
             width: 300,
             height: 30,
         };
-        let indicator = media_indicator(&settings, date, 144.0, WORK, false);
+        let indicator =
+            media_indicator(&settings, date, 144.0, WORK, false, sample_panel(&settings));
         // 32 DIPs × 1.5, 12 DIPs gap × 1.5, vertically centred on the line.
         assert_eq!(indicator.bounds.width, 49);
         assert_eq!(indicator.bounds.height, 49);
@@ -898,7 +963,8 @@ mod tests {
             width: 200,
             height: 20,
         };
-        let indicator = media_indicator(&settings, date, 96.0, WORK, false);
+        let indicator =
+            media_indicator(&settings, date, 96.0, WORK, false, sample_panel(&settings));
         assert_eq!(indicator.bounds.x, 1700 - 8 - 32);
         assert_eq!(indicator.bounds.y, 0); // clamped into the work area
     }
@@ -942,8 +1008,8 @@ mod tests {
             width: 300,
             height: 30,
         };
-        let closed = media_indicator(&settings, date, 144.0, WORK, false);
-        let open = media_indicator(&settings, date, 144.0, WORK, true);
+        let closed = media_indicator(&settings, date, 144.0, WORK, false, sample_panel(&settings));
+        let open = media_indicator(&settings, date, 144.0, WORK, true, sample_panel(&settings));
         // 320 × 184 DIPs at 150%; opening changes nothing but `expanded`.
         assert_eq!(
             (closed.panel_bounds.width, closed.panel_bounds.height),
