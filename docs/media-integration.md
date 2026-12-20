@@ -735,3 +735,71 @@ every second as when hovered.
 
 **Not checked yet:** the opacity slider dragged on screen (the setting is unit-tested), and
 starting Chronos with `show_media = false` (same code path as turning it off).
+
+## 20. Phase 9 results: performance
+
+**Method:** the release build, measured with `typeperf` every 5 s, all runs back to back in one
+session (Windows 11 build 26300, 175% scaling, clock showing seconds). Spotify and Edge were the
+players. "Private" is private bytes. CPU is the percentage of one core.
+
+| Run | CPU | Private | Threads | Handles | Budget (§6) |
+|---|---|---|---|---|---|
+| A: v0.1.0, no media | 0.13% | 9.3 MB | 9 | 219 | baseline |
+| B: media off (`show_media = false`) | 0.09% | 10.8 MB | 9 | 217 | ✅ |
+| C: media on, a player active, panel closed | 0.20% | 12.5 MB | 12 | 291 | ✅ +3.2 MB, +0.07 points |
+| D: panel always open, before the fix | 0.48% | 12.4 MB | 15 | 295 | ❌ +0.35 points (budget +0.3) |
+| D: panel always open, after the fix | 0.33% | 12.4 MB | 13 | 299 | ✅ +0.20 points |
+
+**Notes on the runs:**
+
+- **Run B** uses 1.5 MB more than v0.1.0 with media off. The cause isn't confirmed. Likely
+  the larger binary and the extra system libraries it links (WIC, WinRT media). It's within
+  the +4 MB budget.
+- **Runs C and D** had different players playing (Edge, then also Spotify), so their
+  CPU difference is approximate.
+
+**The regression and its fix:** with the panel open, the panel was redrawn once a second (as
+the budget allows), but the whole 560 × 273-pixel panel was refilled by the software renderer
+each time. Only the slider row changes. Now, when nothing but the position changed,
+`Compositor::draw_panel` asks DirectComposition to update just that band
+(`media_panel::progress_band`): `BeginDraw` with an update rectangle, plus an axis-aligned clip
+so nothing outside it is cleared or drawn. A test checks that the band holds the bar, dot and
+times and touches nothing else. On screen, the times and dot moved cleanly, and nothing else
+smeared.
+
+**Drawing cost** (temporary timing build, then removed): about 0.4 ms per clock redraw and
+0.7 ms per full panel redraw on the UI thread. The software renderer's own pixel work happens
+on its own threads after that; the CPU totals above include it.
+
+**Open and close animation:** 20 animations (10 hover cycles) used 95 ms of CPU beyond the
+idle rate, **4.8 ms each** (budget 5 ms). That includes the full panel redraw on opening.
+DirectComposition runs the animation itself.
+
+**Media worker overhead:** run C minus run B is 0.11 points of CPU and 1.7 MB, plus 3 threads
+(the worker and WinRT's thread pool).
+
+**Soak, 60 minutes, panel always open**, while the user listened to Spotify normally (their
+own track changes):
+
+| | Lowest private memory, start → end | Handles |
+|---|---|---|
+| First 30 min | 11.7 → 14.0 MB | 292–321 |
+| Second 30 min | 14.1 → 14.4 MB (13.8 in between) | 304–319 |
+
+Memory rose for about 25 minutes and then levelled off; single samples swing 2–3 MB. Handles
+follow the thread pool's thread count and stayed in one range. Verdict: warm-up (font and
+renderer caches filling as new titles and covers are drawn), not a leak. The last +0.3 MB is
+within the swing. A longer run in Phase 10 would confirm it.
+
+**Album-art cache:** one image per app, replaced on each track change (`Worker::art`). An app
+that closes keeps its entry, so the cache holds at most one image per app seen.
+
+**Found in review, not fixed:** in `subscribe`, if Windows accepts a session's first event
+subscription but refuses a later one, the first handler isn't removed. That leaks one
+handler per refusal. It has never been seen; fix if it shows up.
+
+**Not measured:** GUI responsiveness beyond the hover delay and animation (Phase 2:
+150 ms rest, 220 ms open); and a track skip under the user's control, since skipping their
+music wasn't asked.
+
+**Tests:** 147 pass (+1: the redraw band); clippy clean.

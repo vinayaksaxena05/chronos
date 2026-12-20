@@ -43,7 +43,7 @@ use ::windows::core::{BOOL, w};
 
 use super::super::{DesktopEvent, DesktopScene, PlatformError};
 use super::desktop_host::DesktopHost;
-use super::media_window::{self, MediaIndicator};
+use super::media_window::{self, MediaIndicator, MediaPanel};
 use super::transparency::{Compositor, PANEL_COLLAPSE_SECONDS};
 
 const TICK_TIMER: usize = 1;
@@ -441,12 +441,22 @@ impl DesktopClock {
                 || shown.panel_bounds.width != view.panel_bounds.width
                 || shown.panel_bounds.height != view.panel_bounds.height
         });
+        // Same size, and nothing but the position moved: the slider row is enough.
+        let progress_only = current.as_ref().is_some_and(|shown| {
+            shown.panel_bounds.width == view.panel_bounds.width
+                && shown.panel_bounds.height == view.panel_bounds.height
+                && MediaPanel {
+                    progress: view.panel.progress,
+                    ..shown.panel.clone()
+                } == view.panel
+        });
         if repaint
             && let Err(error) = self.compositor.draw_panel(
                 view.panel_bounds.width as u32,
                 view.panel_bounds.height as u32,
                 dpi,
                 &view.panel,
+                progress_only,
             )
         {
             failed("drawing the panel of", error);

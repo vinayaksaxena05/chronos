@@ -7,13 +7,13 @@
 //! transparent (alpha 0) on every draw, so there's no background to get wrong:
 //! only the text's own pixels, at the text's own opacity, reach the screen.
 
-use ::windows::Win32::Foundation::{HMODULE, HWND, POINT};
+use ::windows::Win32::Foundation::{HMODULE, HWND, POINT, RECT};
 use ::windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use ::windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
     ID2D1DeviceContext, ID2D1Factory1,
 };
@@ -243,7 +243,7 @@ impl Compositor {
         let Some(surface) = &self.surface else {
             return Ok(());
         };
-        self.draw_into(&surface.surface, dpi, |context| {
+        self.draw_into(&surface.surface, dpi, None, |context| {
             for (line, &(x, y)) in lines.iter().zip(&origins) {
                 let [r, g, b, a] = line.rgba;
                 // SAFETY: called while the context is drawing.
@@ -339,7 +339,7 @@ impl Compositor {
             return Ok(());
         };
         let [r, g, b, a] = rgba;
-        self.draw_into(&surface.surface, dpi, |context| {
+        self.draw_into(&surface.surface, dpi, None, |context| {
             // SAFETY: called while the context is drawing.
             unsafe {
                 let brush = context.CreateSolidColorBrush(&D2D1_COLOR_F { r, g, b, a }, None)?;
@@ -363,6 +363,7 @@ impl Compositor {
         height: u32,
         dpi: f32,
         panel: &MediaPanel,
+        progress_only: bool,
     ) -> Result<()> {
         let Some(media) = &mut self.media else {
             return Ok(());
@@ -377,8 +378,20 @@ impl Compositor {
         let Some(surface) = self.media.as_ref().and_then(|m| m.panel.surface.as_ref()) else {
             return Ok(());
         };
+        // Only the slider row changes every second: redraw just that band, so
+        // the software renderer fills a sixth of the pixels.
+        let update = progress_only.then(|| {
+            let (top, bottom) = media_panel::progress_band(panel.scale);
+            let pixels = dpi / 96.0;
+            RECT {
+                left: 0,
+                top: (top * pixels).floor() as i32,
+                right: width as i32,
+                bottom: ((bottom * pixels).ceil() as i32).min(height as i32),
+            }
+        });
         // SAFETY: `paint` runs inside draw_into's open draw.
-        self.draw_into(&surface.surface, dpi, |context| unsafe {
+        self.draw_into(&surface.surface, dpi, update, |context| unsafe {
             media_panel::paint(context, &self.dwrite, self.icon_font, panel)
         })
     }
@@ -493,6 +506,7 @@ impl Compositor {
         &self,
         surface: &IDCompositionSurface,
         dpi: f32,
+        update: Option<RECT>,
         paint: impl FnOnce(&ID2D1DeviceContext) -> Result<()>,
     ) -> Result<()> {
         // SAFETY: the surface's BeginDraw/EndDraw are paired here, the
@@ -500,8 +514,9 @@ impl Compositor {
         // during the draw.
         unsafe {
             let mut offset = POINT::default();
-            let target: IDXGISurface = surface.BeginDraw(None, &mut offset)?;
-            let painted = self.paint_into(&target, offset, dpi, paint);
+            let target: IDXGISurface =
+                surface.BeginDraw(update.as_ref().map(std::ptr::from_ref), &mut offset)?;
+            let painted = self.paint_into(&target, offset, dpi, update, paint);
             let ended = surface.EndDraw();
             painted?;
             ended?;
@@ -514,9 +529,12 @@ impl Compositor {
         target: &IDXGISurface,
         offset: POINT,
         dpi: f32,
+        update: Option<RECT>,
         paint: impl FnOnce(&ID2D1DeviceContext) -> Result<()>,
     ) -> Result<()> {
         let scale = dpi / 96.0;
+        // With an update rectangle, `offset` is where its top-left lands.
+        let origin = update.map_or((0, 0), |r| (r.left, r.top));
         // SAFETY: called between the surface's BeginDraw and EndDraw.
         unsafe {
             let bitmap = self.context.CreateBitmapFromDxgiSurface(
@@ -537,9 +555,22 @@ impl Compositor {
             self.context.BeginDraw();
             // The surface may live at an offset inside a shared atlas.
             self.context.SetTransform(&Matrix3x2::translation(
-                offset.x as f32 / scale,
-                offset.y as f32 / scale,
+                (offset.x - origin.0) as f32 / scale,
+                (offset.y - origin.1) as f32 / scale,
             ));
+            // Only the update rectangle may be touched: clearing or drawing
+            // outside it would write over the rest of the surface's atlas.
+            if let Some(r) = update {
+                self.context.PushAxisAlignedClip(
+                    &D2D_RECT_F {
+                        left: r.left as f32 / scale,
+                        top: r.top as f32 / scale,
+                        right: r.right as f32 / scale,
+                        bottom: r.bottom as f32 / scale,
+                    },
+                    D2D1_ANTIALIAS_MODE_ALIASED,
+                );
+            }
             // Fully transparent: no background at all.
             self.context.Clear(Some(&D2D1_COLOR_F {
                 r: 0.0,
@@ -548,6 +579,9 @@ impl Compositor {
                 a: 0.0,
             }));
             let painted = paint(&self.context);
+            if update.is_some() {
+                self.context.PopAxisAlignedClip();
+            }
             let ended = self.context.EndDraw(None, None);
             self.context.SetTarget(None);
             painted?;

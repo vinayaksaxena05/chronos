@@ -69,6 +69,9 @@ const OUTLINE: f32 = 0.18;
 const DOT: f32 = 6.0;
 /// How far around the slider's bar a press still grabs it.
 const SLIDER_REACH: f32 = 8.0;
+/// Half the slider row's height: the times (12-pt text) and the dot fit in it,
+/// the artwork (ends at 76) and the buttons (start at 104) don't.
+const BAND: f32 = 10.0;
 /// The player switcher, "‹ 1/2 ›", at the right end of the app row: an
 /// arrow, the count and an arrow, each this wide.
 const SWITCH_Y: f32 = TEXT_ROWS[2];
@@ -108,6 +111,12 @@ pub(super) fn hit(x: f32, y: f32) -> Option<Hit> {
             (left..left + side).contains(&x) && (top..top + side).contains(&y)
         })
         .map(|(button, ..)| Hit::Button(button))
+}
+
+/// The slider row (bar, dot and times), top and bottom in DIPs at `scale`:
+/// all that changes while a track plays. Nothing else is drawn in it.
+pub(super) fn progress_band(scale: f32) -> (f32, f32) {
+    ((SLIDER_Y - BAND) * scale, (SLIDER_Y + BAND) * scale)
 }
 
 /// How far along the slider `x` (as in `hit`) is, 0–1.
@@ -570,6 +579,18 @@ mod tests {
             1.0
         );
         assert_eq!(fraction(Duration::from_secs(5), Duration::ZERO), 0.0);
+    }
+
+    #[test]
+    fn the_progress_band_holds_the_slider_row_and_nothing_else() {
+        // Only this band is redrawn each second, so anything else in it would go stale.
+        let (top, bottom) = progress_band(1.0);
+        assert!(top > PAD + ART, "overlaps the artwork");
+        assert!(top > SWITCH_Y + 16.0, "overlaps the app row and switcher");
+        assert!(bottom < CONTROLS_Y, "overlaps the buttons");
+        assert!(top <= SLIDER_Y - DOT && bottom >= SLIDER_Y + DOT, "cuts the dot");
+        assert!(top <= SLIDER_Y - 8.0 && bottom >= SLIDER_Y + 8.0, "cuts the times");
+        assert_eq!(progress_band(2.0), (top * 2.0, bottom * 2.0));
     }
 
     #[test]
