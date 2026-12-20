@@ -16,11 +16,12 @@ use std::time::Duration;
 
 use ::windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use ::windows::Win32::Graphics::Gdi::{
-    BeginPaint, COLOR_HIGHLIGHT, DEFAULT_GUI_FONT, DT_CENTER, DT_WORDBREAK, DrawTextW, EndPaint,
-    EnumDisplayMonitors, GetMonitorInfoW, GetStockObject, GetSysColorBrush, HDC, HMONITOR,
+    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_HIGHLIGHT, CreateFontW,
+    DEFAULT_CHARSET, DT_CENTER, DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint,
+    EnumDisplayMonitors, FW_NORMAL, GetMonitorInfoW, GetSysColorBrush, HDC, HMONITOR,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW,
-    MonitorFromPoint, MonitorFromRect, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor,
-    TRANSPARENT,
+    MonitorFromPoint, MonitorFromRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
 };
 use ::windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use ::windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
@@ -53,6 +54,55 @@ const HANDLE_ALPHA: u8 = 120;
 /// The reposition handle closes itself after this long without a drag, so
 /// a forgotten one never stays on top of everything.
 const HANDLE_TIMEOUT_MS: u32 = 120_000;
+/// Size of the handle's instructions, in points (scaled by the monitor's DPI).
+const HINT_POINTS: f32 = 11.0;
+
+/// The band of the reposition handle that holds its instructions, so they
+/// never cover the clock: below the clock, or above it when there's no room
+/// below (a clock docked at the bottom of the screen).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct HintStrip {
+    height: i32,
+    above: bool,
+    /// Font height in pixels.
+    font_px: i32,
+}
+
+impl HintStrip {
+    fn new(dpi: f32, room_below: i32) -> Self {
+        let font_px = (HINT_POINTS * dpi / 72.0).round() as i32;
+        // Two lines plus a little padding.
+        let height = font_px * 7 / 2;
+        Self {
+            height,
+            above: room_below < height,
+            font_px,
+        }
+    }
+
+    /// The handle: the clock plus this strip.
+    fn handle(self, clock: PixelRect) -> PixelRect {
+        PixelRect {
+            y: if self.above {
+                clock.y - self.height
+            } else {
+                clock.y
+            },
+            height: clock.height + self.height,
+            ..clock
+        }
+    }
+
+    /// Where the clock goes when the handle's top-left is at `(x, y)`.
+    fn clock_origin(self, x: i32, y: i32) -> (i32, i32) {
+        (x, if self.above { y + self.height } else { y })
+    }
+}
+
+thread_local! {
+    /// The current handle's strip, for its window procedure (same thread).
+    static HINT_STRIP: Cell<HintStrip> = const { Cell::new(HintStrip { height: 0, above: false, font_px: 0 }) };
+}
 
 /// Handles an event; returns `false` if it couldn't right now, in which case
 /// the same event is delivered again shortly.
@@ -206,7 +256,9 @@ impl DesktopClock {
             }
             return;
         }
-        match create_overlay(self.bounds, self.handler) {
+        let strip = HintStrip::new(self.dpi(), room_below(self.bounds));
+        HINT_STRIP.set(strip);
+        match create_overlay(strip.handle(self.bounds), self.handler) {
             Ok(overlay) => self.overlay = Some(overlay),
             Err(error) => log::warn!("couldn't show the reposition handle: {}", error.message()),
         }
@@ -235,15 +287,16 @@ impl DesktopClock {
             // SAFETY: our own window; skipped while the user's drag already
             // put it there, so the drag isn't disturbed.
             unsafe {
+                let handle = HINT_STRIP.get().handle(bounds);
                 let _ = GetWindowRect(overlay, &mut current);
-                if current != rect_of(bounds) {
+                if current != rect_of(handle) {
                     let _ = SetWindowPos(
                         overlay,
                         None,
-                        bounds.x,
-                        bounds.y,
-                        bounds.width,
-                        bounds.height,
+                        handle.x,
+                        handle.y,
+                        handle.width,
+                        handle.height,
                         SWP_NOACTIVATE | SWP_NOZORDER,
                     );
                 }
@@ -520,6 +573,7 @@ unsafe extern "system" fn overlay_proc(
         WM_MOVE => {
             let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+            let (x, y) = HINT_STRIP.get().clock_origin(x, y);
             // SAFETY: GWLP_USERDATA as set by `create_overlay`. A busy
             // controller misses this move; the next one or the drop catches up.
             unsafe { deliver(hwnd, DesktopEvent::Moved { x, y }) };
@@ -547,22 +601,61 @@ unsafe extern "system" fn overlay_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-/// Draws the handle's instructions.
+/// Pixels between the bottom of `bounds` and the bottom of its monitor's work area.
+fn room_below(bounds: PixelRect) -> i32 {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: local out-parameter.
+    unsafe {
+        let monitor = MonitorFromRect(&rect_of(bounds), MONITOR_DEFAULTTONEAREST);
+        let _ = GetMonitorInfoW(monitor, &mut info);
+    }
+    info.rcWork.bottom - (bounds.y + bounds.height)
+}
+
+/// Draws the handle's instructions in its strip, clear of the clock.
 fn paint_hint(hwnd: HWND) {
+    let strip = HINT_STRIP.get();
     let mut text: Vec<u16> = "Drag to move the clock\nDouble-click or press Esc when done"
         .encode_utf16()
         .collect();
-    // SAFETY: standard WM_PAINT handling on our own window.
+    // SAFETY: standard WM_PAINT handling on our own window; the font is
+    // deselected and deleted before returning.
     unsafe {
         let mut paint = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut paint);
         let mut area = RECT::default();
         let _ = GetClientRect(hwnd, &mut area);
-        area.top += 8;
-        let _ = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
+        if strip.above {
+            area.bottom = area.top + strip.height;
+        } else {
+            area.top = area.bottom - strip.height;
+        }
+        area.top += strip.font_px / 4;
+        let font = CreateFontW(
+            -strip.font_px,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            w!("Segoe UI"),
+        );
+        let previous = SelectObject(hdc, font.into());
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, COLORREF(0x00FF_FFFF));
         DrawTextW(hdc, &mut text, &mut area, DT_CENTER | DT_WORDBREAK);
+        SelectObject(hdc, previous);
+        let _ = DeleteObject(font.into());
         let _ = EndPaint(hwnd, &paint);
     }
 }
@@ -665,4 +758,42 @@ fn describe(monitor: HMONITOR) -> Option<Monitor> {
         dpi: x as f32,
         primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CLOCK: PixelRect = PixelRect {
+        x: 100,
+        y: 200,
+        width: 560,
+        height: 193,
+    };
+
+    #[test]
+    fn hint_strip_goes_below_the_clock_when_there_is_room() {
+        let strip = HintStrip::new(168.0, 500); // 175% scaling
+        assert_eq!(strip.font_px, 26);
+        assert_eq!(strip.height, 91);
+        assert!(!strip.above);
+        let handle = strip.handle(CLOCK);
+        assert_eq!(
+            (handle.x, handle.y, handle.width, handle.height),
+            (100, 200, 560, 284)
+        );
+        // Dragging the handle moves the clock's top-left with it.
+        assert_eq!(strip.clock_origin(150, 260), (150, 260));
+    }
+
+    #[test]
+    fn hint_strip_goes_above_a_clock_docked_at_the_bottom() {
+        let strip = HintStrip::new(96.0, 40);
+        assert!(strip.above);
+        let handle = strip.handle(CLOCK);
+        assert_eq!(handle.y, 200 - strip.height);
+        assert_eq!(handle.height, 193 + strip.height);
+        // The handle's top-left sits a strip above the clock's.
+        assert_eq!(strip.clock_origin(handle.x, handle.y), (100, 200));
+    }
 }
