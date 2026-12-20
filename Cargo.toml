@@ -38,6 +38,12 @@ raw-window-handle = "0.6"
 # Direct2D's matrix and vector types (already a dependency of `windows`).
 windows-numerics = "0.3"
 windows = { version = "0.62", features = [
+    # Chronos Media: Windows' media sessions (GSMTC), WinRT basics, artwork
+    # streams, and COM start-up for the media worker's thread.
+    "Foundation",
+    "Media_Control",
+    "Storage_Streams",
+    "Win32_System_Com",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",

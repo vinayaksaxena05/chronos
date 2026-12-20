@@ -389,3 +389,79 @@ centre, 175% scaling):
   while open (not yet seen on screen).
 - **Windows 10:** untested.
 - **Controls:** they don't act yet (Phase 6).
+
+## 13. Phase 3 results: real players (GSMTC feasibility)
+
+**Tool:** `examples/media_sessions.rs`.
+
+- **Default:** lists sessions, read-only.
+- **`watch N`:** logs every event for N seconds.
+- **`toggle`, `next`, `previous`, `seek <app> <±seconds>`:** send one command to the
+  first session whose app ID contains the given name.
+- **Privacy:** titles and artists are printed as lengths unless `--show-text` is added.
+
+Tested on Windows 11 build 26300 with Spotify (Microsoft Store version) and a YouTube
+video in Microsoft Edge, with the user's permission to control both.
+
+**Sandbox note:** commands run from Claude Code's own shell see **no** sessions at all,
+even with both players playing. The same exe run in the user's terminal sees both. That
+shell is isolated from per-user services, so media tests must run in a normal user
+shell. Chronos itself runs as a normal app and is unaffected.
+
+### What each player exposes
+
+| | Spotify (Store) | Edge (YouTube video) |
+|---|---|---|
+| App ID → display name | `SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify` → "Spotify" (via `shell:AppsFolder`) | `MSEdge` → "Microsoft Edge" |
+| Title / artist / album | all present | title and artist present; album empty |
+| Artwork | PNG, 138–187 KB | PNG, 29 KB |
+| Controls enabled while playing | pause, toggle, previous, next, seek | pause, toggle, seek; **previous/next disabled** (single video) |
+| Position updates while playing | a `TimelinePropertiesChanged` every **~4.5 s** | **none**; only on play, pause and seek. One read was 55–61 s stale |
+| Playback rate | not reported (`None`) | 1.0, but **0.0 for a moment after resuming**, while the status already says playing |
+| Duplicate events | track change: 3 timeline + 2 metadata events within 0.2 s, two of them with different track lengths (205.6 → 204.6 s) | every play or pause raises `PlaybackInfoChanged` **twice** |
+
+### Commands
+
+All eight were accepted (`true`) and took effect within about a second:
+
+- **Edge:** pause, play, seek +30 s, seek −30 s.
+- **Spotify:** pause, play, next, previous.
+
+The status and position read back afterwards matched.
+
+### Windows' "current" session
+
+It flips on its own. It was Edge in one run and Spotify in the next, and it changed when
+Spotify was paused. That confirms §4: Chronos picks the session itself (the one you
+chose, else a playing one) and doesn't follow Windows' choice.
+
+### Failure seen: an "error" that is success
+
+While Edge was pausing, one call returned an empty object. The `windows` crate reports
+that as an error whose code is `0x00000000` ("The operation completed successfully").
+The first version of the tool treated it as fatal and stopped.
+
+**Rule for the worker:** every GSMTC call is fallible, including empty results. Treat a
+failed read as "no data this time", keep the last good snapshot, and never let one
+failure end the worker.
+
+### Rules for Phases 4–6, from these results
+
+1. **Extrapolate the position** while playing: `position + (now − LastUpdatedTime) × rate`,
+   clamped to the track. Edge sends no updates at all while playing, and Spotify only
+   every 4.5 s.
+2. **Treat a missing rate, or a rate of 0, as 1.0 while the status is Playing.** Spotify
+   reports no rate, and Edge reports 0.0 just after resuming.
+3. **Merge bursts:** read once after a short quiet period (about 100 ms), not per event.
+   This covers the duplicate events and the corrected track length.
+4. **Enable each control** from `PlaybackInfo.Controls`. Edge's previous/next were
+   correctly reported as disabled.
+5. **Pick the session in Chronos**, not by Windows' current session.
+6. **Every read can fail or come back empty;** keep the last good snapshot.
+
+### Not tested
+
+- Spotify's classic desktop installer (`Spotify.exe`).
+- Chrome and Firefox (not installed or not running).
+- VLC and Windows Media Player.
+- Windows 10.
