@@ -85,6 +85,9 @@ pub enum DesktopEvent {
     /// The seek slider is pressed or dragged to `fraction` (0–1) of the
     /// track; `done` when the button is released there.
     MediaSeek { fraction: f32, done: bool },
+    /// The panel's arrows or the mouse wheel: show the player this many
+    /// places away.
+    MediaSwitch(i32),
 }
 
 /// One line of desktop clock text.

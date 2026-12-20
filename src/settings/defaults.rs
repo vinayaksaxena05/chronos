@@ -5,7 +5,7 @@ use crate::clock::DateFormat;
 
 use super::model::{
     AppearanceSettings, BehaviourSettings, ClockSettings, DesktopSettings, DockPosition,
-    HorizontalAlign, LayoutSettings, Rgb, TypographySettings, VerticalAlign,
+    HorizontalAlign, LayoutSettings, MediaPanelMode, Rgb, TypographySettings, VerticalAlign,
 };
 
 impl Default for DesktopSettings {
@@ -22,6 +22,7 @@ impl Default for DesktopSettings {
             custom_x: 0.0,
             custom_y: 0.0,
             snap_to_edges: true,
+            media_panel: MediaPanelMode::Hover,
         }
     }
 }

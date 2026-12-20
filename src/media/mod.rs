@@ -223,6 +223,39 @@ pub fn choose(snapshot: &MediaSnapshot, keep: Option<&str>) -> Option<usize> {
         .or_else(|| (!sessions.is_empty()).then_some(0))
 }
 
+impl MediaSnapshot {
+    /// The index of `app_id`'s session.
+    pub fn index_of(&self, app_id: &str) -> Option<usize> {
+        self.sessions.iter().position(|s| s.app_id == app_id)
+    }
+}
+
+/// The session `step` places away from `current`, wrapping around: how the
+/// panel's arrows and the mouse wheel switch players by hand.
+pub fn step_session(snapshot: &MediaSnapshot, current: Option<&str>, step: i32) -> Option<usize> {
+    let count = i64::try_from(snapshot.sessions.len())
+        .ok()
+        .filter(|&n| n > 0)?;
+    let from = current.and_then(|id| snapshot.index_of(id)).unwrap_or(0);
+    let to = (from as i64 + i64::from(step)).rem_euclid(count);
+    usize::try_from(to).ok()
+}
+
+/// Whether a session other than `pinned` started playing between two
+/// snapshots: a player picked by hand stays until then (or until it closes).
+pub fn another_started(before: &MediaSnapshot, after: &MediaSnapshot, pinned: &str) -> bool {
+    let was_playing = |id: &str| {
+        before
+            .index_of(id)
+            .and_then(|i| before.sessions.get(i))
+            .is_some_and(|s| s.state == PlaybackState::Playing)
+    };
+    after
+        .sessions
+        .iter()
+        .any(|s| s.app_id != pinned && s.state == PlaybackState::Playing && !was_playing(&s.app_id))
+}
+
 /// A readable name for an app id: known players by name, anything else from
 /// the id itself (`vlc.exe` → "vlc", `Vendor.App_hash!Entry` → "Entry").
 ///
@@ -336,6 +369,55 @@ mod tests {
             }),
             ..session("app", state)
         }
+    }
+
+    #[test]
+    fn switching_by_hand_wraps_around() {
+        let s = snapshot(
+            vec![
+                session("a", PlaybackState::Playing),
+                session("b", PlaybackState::Paused),
+                session("c", PlaybackState::Paused),
+            ],
+            None,
+        );
+        assert_eq!(step_session(&s, Some("b"), 1), Some(2));
+        assert_eq!(step_session(&s, Some("c"), 1), Some(0));
+        assert_eq!(step_session(&s, Some("a"), -1), Some(2));
+        // Nothing shown, or gone: count from the first.
+        assert_eq!(step_session(&s, Some("gone"), 1), Some(1));
+        assert_eq!(step_session(&s, None, -1), Some(2));
+        assert_eq!(step_session(&snapshot(vec![], None), None, 1), None);
+    }
+
+    #[test]
+    fn a_pick_by_hand_gives_way_only_when_another_player_starts() {
+        let before = snapshot(
+            vec![
+                session("a", PlaybackState::Playing),
+                session("pinned", PlaybackState::Paused),
+                session("c", PlaybackState::Paused),
+            ],
+            None,
+        );
+        // Nothing new playing: "a" was already playing.
+        assert!(!another_started(&before, &before, "pinned"));
+        // The pinned one starting is no reason to give way.
+        let mut after = before.clone();
+        if let Some(s) = after.sessions.get_mut(1) {
+            s.state = PlaybackState::Playing;
+        }
+        assert!(!another_started(&before, &after, "pinned"));
+        // "c" starts.
+        let mut after = before.clone();
+        if let Some(s) = after.sessions.get_mut(2) {
+            s.state = PlaybackState::Playing;
+        }
+        assert!(another_started(&before, &after, "pinned"));
+        // A new player appears already playing.
+        let mut after = before.clone();
+        after.sessions.push(session("d", PlaybackState::Playing));
+        assert!(another_started(&before, &after, "pinned"));
     }
 
     #[test]

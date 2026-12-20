@@ -15,7 +15,8 @@ use std::time::{Duration, Instant, SystemTime};
 use chronos::clock::{self, ClockData, ClockEngine};
 use chronos::media::{self, MediaButton, MediaCommand, MediaSession, MediaSnapshot, PlaybackState};
 use chronos::settings::{
-    self as config, Area, ConfigStore, DesktopSettings, DockPosition, Rgb, SAVE_DELAY, Settings,
+    self as config, Area, ConfigStore, DesktopSettings, DockPosition, MediaPanelMode, Rgb,
+    SAVE_DELAY, Settings,
 };
 use chronos::utils::icon::clock_icon_rgba;
 use eframe::egui;
@@ -80,6 +81,9 @@ struct DesktopRuntime {
     /// Where the seek slider is being dragged to, shown instead of the
     /// playback position until it is let go.
     media_drag: Option<Duration>,
+    /// A player picked by hand (the panel's arrows or the mouse wheel): shown
+    /// until it closes or another player starts playing.
+    media_pinned: Option<String>,
 }
 
 impl DesktopRuntime {
@@ -106,7 +110,7 @@ impl DesktopRuntime {
             self.draw();
         }
         let mut next = self.engine.next_update_in(now);
-        if self.media_expanded {
+        if self.panel_open() {
             // The open panel's progress bar and times move once a second.
             self.place_media_indicator();
             next = next.min(Duration::from_secs(1));
@@ -125,9 +129,14 @@ impl DesktopRuntime {
     /// Cheap when nothing changed: the window only moves or redraws on change.
     /// Shown only while a media session exists.
     fn place_media_indicator(&mut self) {
-        let session = media::choose(&self.snapshot, self.media_shown.as_deref())
-            .and_then(|index| self.snapshot.sessions.get(index))
-            .cloned();
+        let index = self
+            .media_pinned
+            .as_deref()
+            .and_then(|pinned| self.snapshot.index_of(pinned))
+            .or_else(|| media::choose(&self.snapshot, self.media_shown.as_deref()));
+        let session = index.and_then(|i| self.snapshot.sessions.get(i)).cloned();
+        let count = self.snapshot.sessions.len();
+        let switcher = index.filter(|_| count > 1).map(|i| (i + 1, count));
         let shown = session.as_ref().map(|s| s.app_id.clone());
         if shown != self.media_shown {
             self.media_drag = None;
@@ -138,7 +147,7 @@ impl DesktopRuntime {
             self.clock.set_media_indicator(None);
             return;
         };
-        if self.media_expanded {
+        if self.panel_open() {
             self.media_progress = match (self.media_drag, session.length()) {
                 (Some(at), Some(end)) => Some((at, end)),
                 // Whole seconds: the times show no more, and the panel is
@@ -148,7 +157,7 @@ impl DesktopRuntime {
                     .map(|(position, end)| (Duration::from_secs(position.as_secs()), end)),
             };
         }
-        let panel = media_panel(&self.settings, &session, self.media_progress);
+        let panel = media_panel(&self.settings, &session, self.media_progress, switcher);
         let wanted = self.clock.text_line().and_then(|line| {
             let monitors = platform::monitors();
             let centre = (line.x + line.width / 2, line.y + line.height / 2);
@@ -158,7 +167,7 @@ impl DesktopRuntime {
                 line,
                 self.clock.dpi(),
                 work,
-                self.media_expanded,
+                self.panel_open(),
                 panel,
             ))
         });
@@ -168,7 +177,13 @@ impl DesktopRuntime {
     /// Takes the media worker's newest snapshot and shows it.
     fn media_changed(&mut self) {
         if let Some(snapshot) = self.media.as_ref().and_then(MediaWorker::take) {
-            self.snapshot = snapshot;
+            let before = std::mem::replace(&mut self.snapshot, snapshot);
+            if let Some(pinned) = self.media_pinned.as_deref()
+                && (self.snapshot.index_of(pinned).is_none()
+                    || media::another_started(&before, &self.snapshot, pinned))
+            {
+                self.media_pinned = None;
+            }
             self.place_media_indicator();
         }
     }
@@ -178,6 +193,22 @@ impl DesktopRuntime {
         if self.media_expanded != expanded {
             self.media_expanded = expanded;
             self.media_drag = None;
+            self.place_media_indicator();
+        }
+    }
+
+    /// Whether the panel shows: hovered, or set to always.
+    fn panel_open(&self) -> bool {
+        self.media_expanded || self.settings.desktop.media_panel == MediaPanelMode::Always
+    }
+
+    /// Shows the player `step` away from the shown one, and keeps it (see
+    /// `media_pinned`).
+    fn media_switch(&mut self, step: i32) {
+        let next = media::step_session(&self.snapshot, self.media_shown.as_deref(), step)
+            .and_then(|i| self.snapshot.sessions.get(i));
+        if let Some(session) = next {
+            self.media_pinned = Some(session.app_id.clone());
             self.place_media_indicator();
         }
     }
@@ -324,6 +355,7 @@ pub fn run(startup: Startup) -> Outcome {
         media_progress: None,
         media_expanded: false,
         media_drag: None,
+        media_pinned: None,
     }));
     install_handler(&runtime);
     runtime.borrow_mut().tick(true);
@@ -361,6 +393,7 @@ fn install_handler(runtime: &Rc<RefCell<DesktopRuntime>>) {
             DesktopEvent::MediaCollapse => runtime.set_media_expanded(false),
             DesktopEvent::MediaButton(button) => runtime.media_button(button),
             DesktopEvent::MediaSeek { fraction, done } => runtime.media_seek(fraction, done),
+            DesktopEvent::MediaSwitch(step) => runtime.media_switch(step),
         }
         true
     });
@@ -740,6 +773,7 @@ fn media_panel(
     settings: &Settings,
     session: &MediaSession,
     progress: Option<(Duration, Duration)>,
+    switcher: Option<(usize, usize)>,
 ) -> MediaPanel {
     let t = &settings.typography;
     let a = &settings.appearance;
@@ -758,6 +792,7 @@ fn media_panel(
         ]
         .map(|button| session.command_for(button).is_some()),
         seekable: session.controls.seek,
+        switcher,
         family: t.date_font.clone(),
         weight: t.date_weight,
         text_rgba: text,
@@ -1000,7 +1035,7 @@ mod tests {
             timeline: None,
             artwork: None,
         };
-        media_panel(settings, &session, None)
+        media_panel(settings, &session, None, None)
     }
 
     #[test]

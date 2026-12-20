@@ -227,7 +227,7 @@ The spec's `src/renderer/media_*.rs` (egui) and its eight `src/media/*` modules 
 enabled = true          # nothing shows without a media session; false removes the feature
 ```
 
-Everything else is inherited from the existing appearance settings: date font and weight, time and date colours and opacities, scale, and dock position (which decides up or down). The panel background uses the existing `background_color` with its own `appearance.media_opacity` (added in Phase 6b at the user's request; Settings → Appearance → "Media panel"). Its text colours are chosen to read on that background, not taken from the clock.
+Everything else is inherited from the existing appearance settings: date font and weight, time and date colours and opacities, scale, and dock position (which decides up or down). The panel background uses the existing `background_color` with its own `appearance.media_opacity` (added in Phase 6b at the user's request; Settings → Appearance → "Media panel"). Its text colours are chosen to read on that background, not taken from the clock. Phase 7 added `desktop.media_panel = "hover" | "always"` (Settings → Desktop → "Media panel"), also at the user's request.
 
 **Scope:** v1.0.0 is **desktop mode only**. Window mode (the eframe fallback) shows no media.
 
@@ -657,3 +657,47 @@ y axis and each element having its own border", plus readable colours and a sepa
   Background colour, not the wallpaper, so light text on a nearly clear panel over a bright
   wallpaper can be hard to read. That is the user's setting to choose.
 - **Hover highlights on the buttons:** not built, because nobody asked for them.
+
+## 18. Phase 7 results: several players at once
+
+**The spec's Phase 7 items:**
+
+| Item | State |
+|---|---|
+| Session enumeration | Already done in Phase 4: the worker follows every session |
+| Deterministic selection | Already done in Phase 4: `media::choose` |
+| Source application labels | Already done in Phase 5: the app row |
+| **Manual session switching** | **New:** "‹ 1/2 ›" at the right end of the app row, shown only with more than one player, plus the mouse wheel over the panel (one player per notch) |
+| Session removal | `choose` falls back when the shown player goes; a player picked by hand is dropped when its session ends |
+
+**Picked by hand:** the user chose this behaviour. A player you switch to stays shown until
+it closes or a *different* player starts playing (`media::another_started`); then the
+automatic rules take over again. Switching sets `media_pinned` in the controller.
+`media::step_session` gives the next player, wrapping around.
+
+**New setting, at the user's request:** `desktop.media_panel = "hover"` (default) or
+`"always"`, in Settings → Desktop → "Media panel". With "always" the panel stays open
+whenever a player exists. Hover and leave no longer close it, and its progress updates
+every second as when hovered.
+
+**Verified on Windows 11 build 26300**, with Spotify (paused) and a live stream in Edge (playing):
+
+| Check | Result |
+|---|---|
+| Switcher shown with two players | ✅ "‹ 2/2 ›" on Edge |
+| Click ‹ | ✅ Spotify shown, "1/2", and it stayed (4 s and more) although Edge was the one playing |
+| Mouse wheel down over the panel | ✅ Back to Edge, "2/2" |
+| `media_panel = "always"`, pointer away | ✅ Panel open without hovering |
+| Always: hover, then leave | ✅ Stayed open |
+| Browser cover | ✅ Edge gave the stream's thumbnail (also seen in Phase 6a) |
+| Tests | ✅ 145 pass (+2: wrap-around switching, when a hand pick gives way; hit test extended); clippy clean |
+
+**Not checked yet:**
+
+- **A hand pick giving way on screen:** it needs a different player to start while one is
+  picked. Unit-tested.
+- **The Settings → Desktop radio buttons:** tested through the config file only.
+- **Two sessions from the same app (two Edge tabs):** not seen. Edge has shown one session
+  so far. If one appears, both share an app id, and switching treats them as one.
+- **CPU with "always" while music plays:** the panel redraws once a second. Not measured
+  yet; that belongs to the Phase 9 performance run.

@@ -4,7 +4,7 @@
 
 use eframe::egui;
 
-use chronos::settings::{DOCK_MARGIN_RANGE, DesktopSettings, DockPosition};
+use chronos::settings::{DOCK_MARGIN_RANGE, DesktopSettings, DockPosition, MediaPanelMode};
 
 const GRID_SPACING: [f32; 2] = [24.0, 8.0];
 
@@ -138,6 +138,17 @@ fn placement(
             .on_hover_text(
                 "When you drop the clock near a corner, edge or the centre, it docks there.",
             );
+            ui.end_row();
+
+            ui.label("Media panel");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut desktop.media_panel, MediaPanelMode::Hover, "On hover")
+                    .on_hover_text(
+                        "Opens while the pointer rests on the music note beside the clock.",
+                    );
+                ui.radio_value(&mut desktop.media_panel, MediaPanelMode::Always, "Always")
+                    .on_hover_text("Stays open whenever an app is playing or paused.");
+            });
             ui.end_row();
         });
     ui.add_space(8.0);

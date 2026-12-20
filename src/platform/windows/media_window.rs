@@ -18,9 +18,9 @@ use std::mem::size_of;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ::windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use ::windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use ::windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, DeleteObject, RGN_OR, SetWindowRgn,
+    CombineRgn, CreateRectRgn, DeleteObject, RGN_OR, ScreenToClient, SetWindowRgn,
 };
 use ::windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use ::windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -29,12 +29,12 @@ use ::windows::Win32::UI::Input::KeyboardAndMouse::{
 use ::windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GWLP_USERDATA, HWND_TOP, IDC_ARROW, KillTimer, LoadCursorW,
     MA_NOACTIVATE, RegisterClassExW, SWP_NOACTIVATE, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_TIMER,
-    WNDCLASSEXW, WS_CHILD, WS_EX_NOACTIVATE, WS_VISIBLE,
+    WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_EX_NOACTIVATE, WS_VISIBLE,
 };
 use ::windows::core::{Result, w};
 
-use chronos::media::{Artwork, MediaButton};
+use chronos::media::Artwork;
 
 use super::super::DesktopEvent;
 use super::desktop_window::{
@@ -64,7 +64,9 @@ thread_local! {
     /// The panel's rectangle in window coordinates, while it takes input.
     static PANEL_REGION: Cell<Option<RECT>> = const { Cell::new(None) };
     /// The button pressed and not yet released: a click needs both on it.
-    static PRESSED: Cell<Option<MediaButton>> = const { Cell::new(None) };
+    static PRESSED: Cell<Option<Hit>> = const { Cell::new(None) };
+    /// Wheel movement not yet turned into a switch (touchpads send small steps).
+    static WHEEL: Cell<i32> = const { Cell::new(0) };
     /// While the slider is dragged: the last fraction sent.
     static SEEKING: Cell<Option<f32>> = const { Cell::new(None) };
 }
@@ -100,6 +102,9 @@ pub struct MediaPanel {
     pub buttons: [bool; 3],
     /// Whether the app allows seeking: the slider shows its dot.
     pub seekable: bool,
+    /// Which player this is and how many there are (1-based), when more
+    /// than one: the arrows to switch show.
+    pub switcher: Option<(usize, usize)>,
     /// Font family and weight for the panel's text (the date's).
     pub family: String,
     pub weight: u16,
@@ -279,12 +284,12 @@ unsafe extern "system" fn window_proc(
             let target = on_panel(point(lparam))
                 .and_then(|(x, y)| media_panel::hit(x, y).map(|hit| (x, hit)));
             match target {
-                Some((_, Hit::Button(button))) => PRESSED.set(Some(button)),
                 Some((x, Hit::Slider)) => {
                     // SAFETY: our own window, during its button press.
                     unsafe { SetCapture(hwnd) };
                     seek(hwnd, x);
                 }
+                Some((_, pressed)) => PRESSED.set(Some(pressed)),
                 None => {}
             }
             return LRESULT(0);
@@ -312,13 +317,32 @@ unsafe extern "system" fn window_proc(
                     // SAFETY: our own window and timer id.
                     unsafe { SetTimer(Some(hwnd), MEDIA_COLLAPSE_TIMER, COLLAPSE_DELAY_MS, None) };
                 }
-            } else if let Some(button) = PRESSED.take() {
+            } else if let Some(pressed) = PRESSED.take() {
                 let over = on_panel(at).and_then(|(x, y)| media_panel::hit(x, y));
-                if over == Some(Hit::Button(button)) {
-                    send(hwnd, DesktopEvent::MediaButton(button));
+                match pressed {
+                    _ if over != Some(pressed) => {}
+                    Hit::Button(button) => send(hwnd, DesktopEvent::MediaButton(button)),
+                    Hit::Switch(step) => send(hwnd, DesktopEvent::MediaSwitch(step)),
+                    Hit::Slider => {}
                 }
             }
             return LRESULT(0);
+        }
+        // The wheel over the open panel switches players: up goes back, down on.
+        WM_MOUSEWHEEL => {
+            let (x, y) = point(lparam);
+            let mut at = POINT { x, y };
+            // SAFETY: our own window; the wheel reports screen coordinates.
+            let _ = unsafe { ScreenToClient(hwnd, &mut at) };
+            if on_panel((at.x, at.y)).is_some() {
+                let total = WHEEL.get() + i32::from((wparam.0 >> 16) as u16 as i16);
+                // One player per notch (120); a touchpad's small steps add up.
+                WHEEL.set(total % 120);
+                if total / 120 != 0 {
+                    send(hwnd, DesktopEvent::MediaSwitch(-(total / 120)));
+                }
+                return LRESULT(0);
+            }
         }
         // Capture taken away mid-drag (another window, Alt+Tab): finish there.
         WM_CAPTURECHANGED => {

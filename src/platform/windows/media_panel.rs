@@ -69,12 +69,20 @@ const OUTLINE: f32 = 0.18;
 const DOT: f32 = 6.0;
 /// How far around the slider's bar a press still grabs it.
 const SLIDER_REACH: f32 = 8.0;
+/// The player switcher, "‹ 1/2 ›", at the right end of the app row: an
+/// arrow, the count and an arrow, each this wide.
+const SWITCH_Y: f32 = TEXT_ROWS[2];
+const ARROW: f32 = 20.0;
+const COUNT: f32 = 24.0;
+const SWITCH_LEFT: f32 = SIZE.0 - PAD - ARROW - COUNT - ARROW;
 
 /// What a point on the panel is over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Hit {
     Button(MediaButton),
     Slider,
+    /// Switch players: -1 back, 1 on.
+    Switch(i32),
 }
 
 /// What the point (`x`, `y`), in DIPs at scale 1.0 from the panel's
@@ -85,6 +93,14 @@ pub(super) fn hit(x: f32, y: f32) -> Option<Hit> {
     let across = (SLIDER_Y - reach..=SLIDER_Y + reach).contains(&y);
     if along && across {
         return Some(Hit::Slider);
+    }
+    if (SWITCH_Y - 4.0..SWITCH_Y + 20.0).contains(&y) {
+        if (SWITCH_LEFT..SWITCH_LEFT + ARROW).contains(&x) {
+            return Some(Hit::Switch(-1));
+        }
+        if (SIZE.0 - PAD - ARROW..SIZE.0 - PAD).contains(&x) {
+            return Some(Hit::Switch(1));
+        }
     }
     control_boxes()
         .into_iter()
@@ -121,6 +137,8 @@ const PREVIOUS: &str = "\u{F8AC}";
 const NEXT: &str = "\u{F8AD}";
 const PLAY: &str = "\u{F5B0}";
 const PAUSE: &str = "\u{F8AE}";
+const CHEVRON_LEFT: &str = "\u{E76B}";
+const CHEVRON_RIGHT: &str = "\u{E76C}";
 
 /// Paints `panel` at the context's origin, `SIZE` × `panel.scale` DIPs.
 ///
@@ -246,8 +264,43 @@ pub(super) unsafe fn paint(
                 continue;
             };
             rows.next();
-            let layout = text.line(line, size, text_width, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
+            // The switcher takes the right end of the last row.
+            let width = if panel.switcher.is_some() && y == SWITCH_Y {
+                SWITCH_LEFT - 8.0 - TEXT_X
+            } else {
+                text_width
+            };
+            let layout = text.line(line, size, width, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
             draw(&layout, TEXT_X * k, y * k, rgba)?;
+        }
+
+        // "‹ 1/2 ›" when more than one player is active.
+        if let Some((number, count)) = panel.switcher {
+            for (glyph, left) in [
+                (CHEVRON_LEFT, SWITCH_LEFT),
+                (CHEVRON_RIGHT, SIZE.0 - PAD - ARROW),
+            ] {
+                let layout = text.glyph(icon_font, glyph, 10.0, ARROW)?;
+                draw(
+                    &layout,
+                    left * k,
+                    (SWITCH_Y - 2.0) * k,
+                    panel.secondary_rgba,
+                )?;
+            }
+            let label = text.line(
+                &format!("{number}/{count}"),
+                12.0,
+                COUNT,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            )?;
+            draw(
+                &label,
+                (SWITCH_LEFT + ARROW) * k,
+                SWITCH_Y * k,
+                panel.secondary_rgba,
+            )?;
         }
 
         // Progress: only when the duration is known.
@@ -537,5 +590,10 @@ mod tests {
         assert_eq!(slider_fraction(SIZE.0 / 2.0), 0.5);
         assert_eq!(slider_fraction(-50.0), 0.0);
         assert_eq!(slider_fraction(SIZE.0 + 50.0), 1.0);
+        // The switcher's arrows, at the end of the app row; the count between them isn't one.
+        let middle = SWITCH_Y + 8.0;
+        assert_eq!(hit(SWITCH_LEFT + ARROW / 2.0, middle), Some(Hit::Switch(-1)));
+        assert_eq!(hit(SIZE.0 - PAD - ARROW / 2.0, middle), Some(Hit::Switch(1)));
+        assert_eq!(hit(SWITCH_LEFT + ARROW + COUNT / 2.0, middle), None);
     }
 }

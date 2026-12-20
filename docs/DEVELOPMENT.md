@@ -130,6 +130,7 @@ margin_y = 32.0
 custom_x = 0.0                 # for "custom": offset from the monitor's work area
 custom_y = 0.0
 snap_to_edges = true
+media_panel = "hover"          # hover or always: when the media panel shows
 ```
 
 Starting with Windows isn't stored here. It lives in the registry (see below).

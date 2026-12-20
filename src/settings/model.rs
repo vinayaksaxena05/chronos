@@ -52,6 +52,20 @@ pub struct DesktopSettings {
     /// After repositioning, dock to the nearest position when the clock is
     /// dropped close to it.
     pub snap_to_edges: bool,
+    /// When the media panel (what's playing) shows: on hovering the music
+    /// note beside the clock, or always.
+    pub media_panel: MediaPanelMode,
+}
+
+/// When the media panel shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MediaPanelMode {
+    /// Opens while the pointer rests on the music note.
+    #[default]
+    Hover,
+    /// Stays open whenever something is playing or paused.
+    Always,
 }
 
 /// A docking position on a monitor's work area.

@@ -17,8 +17,8 @@ pub use manager::{
 };
 pub use model::{
     AppearanceSettings, BehaviourSettings, ClockSettings, DesktopSettings, DockPosition,
-    HorizontalAlign, LayoutSettings, ParseColorError, Rgb, Settings, TypographySettings,
-    VerticalAlign,
+    HorizontalAlign, LayoutSettings, MediaPanelMode, ParseColorError, Rgb, Settings,
+    TypographySettings, VerticalAlign,
 };
 pub use validation::{
     DATE_SIZE_RANGE, DOCK_MARGIN_RANGE, FONT_WEIGHT_RANGE, OPACITY_RANGE, SCALE_RANGE,
