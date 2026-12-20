@@ -326,3 +326,66 @@ centre, 175% scaling):
   type works; Phase 2 adds behaviour);
 - the classic (Windows 10) layout;
 - memory cost (Phase 9).
+
+## 12. Phase 2 results: hover expansion (placeholder data)
+
+**Built:**
+
+- **`media_window.rs`:** the window now covers the indicator plus the panel's area.
+  - **Region:** the part that takes input is the indicator alone while closed, and both
+    while open.
+  - **Hover and leave:** `TrackMouseEvent` hover (150 ms) asks to open. Leaving starts a
+    400 ms delay before closing, cancelled if the pointer comes back.
+  - **Delivery:** requests go to the controller as `DesktopEvent::MediaExpand` /
+    `MediaCollapse` through the clock's handler, with the existing retry-on-busy path.
+  - **Closing:** the region shrinks only after the close animation has played.
+- **`media_panel.rs` (new):** paints the panel with Direct2D/DirectWrite. No image
+  assets: Windows' icon font supplies the glyphs.
+  - **Layout:** 320 × 184 DIPs at the default date size, scaling with date size × scale,
+    on a 4-DIP grid.
+  - **Contents:** an artwork placeholder tile; title, artist and app, each one line cut
+    with an ellipsis; a progress bar with tabular times; solid previous / play-pause /
+    next glyphs.
+  - **Colours:** the panel background is the existing `background_color` at
+    `window_opacity`, with a hairline edge in the time colour at 8%.
+- **`transparency.rs`:** the media window's composition is a root visual with two
+  children, the indicator and the panel, each with its own surface. The panel is drawn
+  only when its content changes.
+  - **Opening:** a `RectangleClip` growing from the indicator's side, plus an opacity
+    fade, as `IDCompositionAnimation` ease-out cubics (220 ms open, 160 ms close).
+  - **Cost:** DWM runs the animation, so Chronos draws nothing per frame.
+  - **Reduced motion:** instant when Windows' Animation effects are off.
+- **`desktop.rs`:** the panel opens below the indicator with right edges lined up,
+  kept inside the work area sideways, and above the indicator when there's no room
+  below. The rule is pure and unit-tested.
+- **Placeholder content:** still behind `CHRONOS_MEDIA_MOCK` (marked `shortcut:`).
+
+**Verified on Windows 11 build 26300** (debug build, test config, clock centred, 175%):
+
+| Check | Result |
+|---|---|
+| Hover opens the panel below the indicator | ✅ Captured on screen |
+| Moving into the panel keeps it open | ✅ |
+| Leaving closes it | ✅ Closed within about a second |
+| Closed area returns to the desktop | ✅ `WindowFromPoint` inside it gives `SHELLDLL_DefView`; on the indicator, `ChronosMediaIndicator` |
+| Long title | ✅ Cut with an ellipsis |
+| Tests | ✅ 128 pass (+7: panel placement down/up/clamped/scaled, times, progress); clippy clean |
+
+**Quality gates:**
+
+- **Ponytail:** ship. Noted: reopening during the 160 ms close animation restarts from
+  closed, a small blink on very quick re-entries. Accepted.
+- **Unslop audit:** light slop (no gradients, glows, emoji, uppercase labels or heavy
+  shadows). Applied, with your approval:
+  1. spacing on the 4-DIP grid, with the text rows spanning the artwork;
+  2. solid control glyphs (`F8AC`, `F5B0`, `F8AE`, `F8AD`);
+  3. tabular figures for the times.
+
+  Not applied: drawing the elapsed time in the clock's time font.
+
+**Open:**
+
+- **Bottom-docked clocks:** the panel opens upward there and covers the clock's time
+  while open (not yet seen on screen).
+- **Windows 10:** untested.
+- **Controls:** they don't act yet (Phase 6).

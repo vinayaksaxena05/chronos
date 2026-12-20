@@ -20,8 +20,9 @@ mod windows;
 
 #[cfg(windows)]
 pub use self::windows::{
-    DesktopClock, MediaIndicator, Monitor, PixelRect, Shell, guard_hidden_window_against_close,
-    init_dpi_awareness, monitors, set_launch_at_startup, startup_state, window_is_reachable,
+    DesktopClock, MEDIA_PANEL_SIZE, MediaIndicator, MediaPanel, Monitor, PixelRect, Shell,
+    guard_hidden_window_against_close, init_dpi_awareness, monitors, set_launch_at_startup,
+    startup_state, window_is_reachable,
 };
 
 /// A request from the tray icon, its menu, the global hotkey or Windows.
@@ -72,6 +73,10 @@ pub enum DesktopEvent {
     /// The user finished repositioning (double-click, right-click, Enter or
     /// Esc on the handle).
     RepositionDone,
+    /// The pointer rested on the media indicator: open the panel.
+    MediaExpand,
+    /// The pointer left the indicator and panel a moment ago: close it.
+    MediaCollapse,
 }
 
 /// One line of desktop clock text.

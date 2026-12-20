@@ -31,25 +31,30 @@ use ::windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EVENT_OBJECT_REORDER, GW_HWNDPREV,
     GWLP_USERDATA, GetClientRect, GetParent, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, HTCAPTION, IDC_SIZEALL, IsWindow, KillTimer, LWA_ALPHA, LoadCursorW,
-    MONITORINFOF_PRIMARY, RegisterClassExW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_MOVE,
-    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONUP, WM_PAINT, WM_SETCURSOR, WM_TIMER,
-    WNDCLASSEXW, WS_CHILD, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    MONITORINFOF_PRIMARY, RegisterClassExW, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, SystemParametersInfoW,
+    WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_MOVE, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_NCRBUTTONUP, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_CHILD,
+    WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_VISIBLE,
 };
 use ::windows::core::{BOOL, w};
 
 use super::super::{DesktopEvent, DesktopScene, PlatformError};
 use super::desktop_host::DesktopHost;
 use super::media_window::{self, MediaIndicator};
-use super::transparency::Compositor;
+use super::transparency::{Compositor, PANEL_COLLAPSE_SECONDS};
 
 const TICK_TIMER: usize = 1;
 const SAVE_TIMER: usize = 2;
 /// On the reposition handle: the drag ended / repositioning is finished.
 const DROP_TIMER: usize = 3;
 const DONE_TIMER: usize = 4;
+/// On the media window: the pointer rested on the indicator / left the region
+/// a moment ago.
+pub(super) const MEDIA_EXPAND_TIMER: usize = 5;
+pub(super) const MEDIA_COLLAPSE_TIMER: usize = 6;
 /// Opacity of the reposition handle, 0–255: the clock shows through it.
 const HANDLE_ALPHA: u8 = 120;
 /// The reposition handle closes itself after this long without a drag, so
@@ -358,24 +363,26 @@ impl DesktopClock {
         })
     }
 
-    /// Shows, moves, restyles or (with `None`) removes the media indicator.
-    /// Does nothing when `wanted` is what's already shown.
+    /// Shows, updates or (with `None`) removes the media indicator and its
+    /// panel. Only what changed is redone: moving repositions the window,
+    /// new content redraws, opening or closing animates.
     pub fn set_media_indicator(&mut self, wanted: Option<MediaIndicator>) {
-        let current = self.indicator.map(|(_, shown)| shown);
+        let current = self.indicator.as_ref().map(|(_, shown)| shown.clone());
         if wanted == current {
             return;
         }
-        let Some(indicator) = wanted else {
+        let Some(view) = wanted else {
             self.remove_indicator();
             return;
         };
         let hwnd = match self.indicator {
             Some((hwnd, _)) => hwnd,
             None if self.indicator_failed => return,
-            None => match media_window::create(self.host.icons) {
+            None => match media_window::create(self.host.icons, self.handler as isize) {
                 Ok(hwnd) => {
-                    if let Err(error) = self.compositor.attach_indicator(hwnd) {
+                    if let Err(error) = self.compositor.attach_media(hwnd) {
                         log::warn!("the media indicator can't be drawn: {}", error.message());
+                        media_window::detach(hwnd);
                         // SAFETY: our own, just-created window.
                         let _ = unsafe { DestroyWindow(hwnd) };
                         self.indicator_failed = true;
@@ -390,29 +397,96 @@ impl DesktopClock {
                 }
             },
         };
-        media_window::place(hwnd, indicator.bounds, self.host.icons_origin());
-        // Moving needs no redraw; a new size or style does.
-        let restyle = current.is_none_or(|shown| {
-            shown.bounds.width != indicator.bounds.width
-                || shown.glyph_size != indicator.glyph_size
-                || shown.rgba != indicator.rgba
+        let dpi = self.dpi();
+        // The window covers both; its region decides what takes input.
+        let window = union(view.bounds, view.panel_bounds);
+        let indicator = relative(view.bounds, window);
+        let panel = relative(view.panel_bounds, window);
+        let moved = current.as_ref().is_none_or(|shown| {
+            shown.bounds != view.bounds || shown.panel_bounds != view.panel_bounds
+        });
+        let toggled = current
+            .as_ref()
+            .is_none_or(|shown| shown.expanded != view.expanded);
+        let failed = |what: &str, error: ::windows::core::Error| {
+            log::warn!("{what} the media indicator failed: {}", error.message());
+        };
+
+        if moved {
+            media_window::place(hwnd, window, self.host.icons_origin());
+            if let Err(error) = self
+                .compositor
+                .set_media_offsets((indicator.left, indicator.top), (panel.left, panel.top))
+            {
+                failed("placing", error);
+            }
+        }
+        let restyle = current.as_ref().is_none_or(|shown| {
+            shown.bounds.width != view.bounds.width
+                || shown.glyph_size != view.glyph_size
+                || shown.rgba != view.rgba
         });
         if restyle
             && let Err(error) = self.compositor.draw_indicator(
-                indicator.bounds.width as u32,
-                self.dpi(),
-                indicator.glyph_size,
-                indicator.rgba,
+                view.bounds.width as u32,
+                dpi,
+                view.glyph_size,
+                view.rgba,
             )
         {
-            log::warn!("drawing the media indicator failed: {}", error.message());
+            failed("drawing", error);
         }
-        self.indicator = Some((hwnd, indicator));
+        let repaint = current.as_ref().is_none_or(|shown| {
+            shown.panel != view.panel
+                || shown.panel_bounds.width != view.panel_bounds.width
+                || shown.panel_bounds.height != view.panel_bounds.height
+        });
+        if repaint
+            && let Err(error) = self.compositor.draw_panel(
+                view.panel_bounds.width as u32,
+                view.panel_bounds.height as u32,
+                dpi,
+                &view.panel,
+            )
+        {
+            failed("drawing the panel of", error);
+        }
+        if moved || toggled {
+            // Closing: shrink the input area once the animation has played.
+            let closing = toggled && !view.expanded && current.is_some();
+            let shrink_after = if closing {
+                (PANEL_COLLAPSE_SECONDS * 1000.0) as u32
+            } else {
+                0
+            };
+            media_window::set_shape(
+                hwnd,
+                indicator,
+                view.expanded.then_some(panel),
+                shrink_after,
+            );
+        }
+        if toggled {
+            let size = (
+                view.panel_bounds.width as f32,
+                view.panel_bounds.height as f32,
+            );
+            let upward = view.panel_bounds.y < view.bounds.y;
+            let animate = current.is_some() && animations_enabled();
+            if let Err(error) = self
+                .compositor
+                .show_panel(view.expanded, size, upward, animate)
+            {
+                failed("animating", error);
+            }
+        }
+        self.indicator = Some((hwnd, view));
     }
 
     fn remove_indicator(&mut self) {
         if let Some((hwnd, _)) = self.indicator.take() {
-            self.compositor.detach_indicator();
+            media_window::detach(hwnd);
+            self.compositor.detach_media();
             // SAFETY: our own window.
             let _ = unsafe { DestroyWindow(hwnd) };
         }
@@ -552,12 +626,14 @@ unsafe extern "system" fn on_reorder(
 
 /// Turns one of our one-shot timers into its event. Returns false for timers
 /// that aren't ours.
-fn on_timer(hwnd: HWND, id: usize) -> bool {
+pub(super) fn on_timer(hwnd: HWND, id: usize) -> bool {
     let event = match id {
         TICK_TIMER => DesktopEvent::Tick,
         SAVE_TIMER => DesktopEvent::SaveDue,
         DROP_TIMER => DesktopEvent::Dropped,
         DONE_TIMER => DesktopEvent::RepositionDone,
+        MEDIA_EXPAND_TIMER => DesktopEvent::MediaExpand,
+        MEDIA_COLLAPSE_TIMER => DesktopEvent::MediaCollapse,
         _ => return false,
     };
     // SAFETY: timers are one-shot here: stop this one before handling, the
@@ -737,6 +813,45 @@ fn paint_hint(hwnd: HWND) {
         let _ = DeleteObject(font.into());
         let _ = EndPaint(hwnd, &paint);
     }
+}
+
+/// The smallest rectangle holding both.
+fn union(a: PixelRect, b: PixelRect) -> PixelRect {
+    let (left, top) = (a.x.min(b.x), a.y.min(b.y));
+    let right = (a.x + a.width).max(b.x + b.width);
+    let bottom = (a.y + a.height).max(b.y + b.height);
+    PixelRect {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    }
+}
+
+/// `inner` in the coordinates of `outer`'s top-left.
+fn relative(inner: PixelRect, outer: PixelRect) -> RECT {
+    RECT {
+        left: inner.x - outer.x,
+        top: inner.y - outer.y,
+        right: inner.x - outer.x + inner.width,
+        bottom: inner.y - outer.y + inner.height,
+    }
+}
+
+/// Windows' "Animation effects" setting (Settings → Accessibility → Visual
+/// effects); true if it can't be read.
+fn animations_enabled() -> bool {
+    let mut enabled = BOOL(1);
+    // SAFETY: a local out-parameter of the documented type.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut enabled as *mut BOOL).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    read.is_err() || enabled.as_bool()
 }
 
 fn rect_of(bounds: PixelRect) -> RECT {

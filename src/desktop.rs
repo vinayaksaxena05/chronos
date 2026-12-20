@@ -21,8 +21,8 @@ use eframe::egui;
 
 use crate::app::Startup;
 use crate::platform::{
-    self, DesktopClock, DesktopEvent, DesktopScene, MediaIndicator, MenuState, Monitor, PixelRect,
-    Shell, ShellCommand, StartupState, TextStyle,
+    self, DesktopClock, DesktopEvent, DesktopScene, MEDIA_PANEL_SIZE, MediaIndicator, MediaPanel,
+    MenuState, Monitor, PixelRect, Shell, ShellCommand, StartupState, TextStyle,
 };
 use crate::renderer::font_manager::FontManager;
 use crate::ui::behaviour_panel::BehaviourInfo;
@@ -69,6 +69,8 @@ struct DesktopRuntime {
     // shortcut: placeholder for Chronos Media Phase 1 (`CHRONOS_MEDIA_MOCK`); the
     // media worker replaces it in Phase 4.
     media_mock: bool,
+    /// Whether the media panel is open (the pointer rested on the indicator).
+    media_expanded: bool,
 }
 
 impl DesktopRuntime {
@@ -120,9 +122,18 @@ impl DesktopRuntime {
                     line,
                     self.clock.dpi(),
                     work,
+                    self.media_expanded,
                 ))
             });
         self.clock.set_media_indicator(wanted);
+    }
+
+    /// Opens or closes the media panel.
+    fn set_media_expanded(&mut self, expanded: bool) {
+        if self.media_expanded != expanded {
+            self.media_expanded = expanded;
+            self.place_media_indicator();
+        }
     }
 
     /// Applies edited settings: format, position and size, a redraw, and a
@@ -213,6 +224,7 @@ pub fn run(startup: Startup) -> Outcome {
         reattach_due: false,
         retry_delay: FIRST_RETRY,
         media_mock: std::env::var_os("CHRONOS_MEDIA_MOCK").is_some(),
+        media_expanded: false,
     }));
     install_handler(&runtime);
     runtime.borrow_mut().tick(true);
@@ -246,6 +258,8 @@ fn install_handler(runtime: &Rc<RefCell<DesktopRuntime>>) {
             DesktopEvent::Moved { x, y } => runtime.dragged(x, y),
             DesktopEvent::Dropped => runtime.dropped(),
             DesktopEvent::RepositionDone => runtime.clock.end_reposition(),
+            DesktopEvent::MediaExpand => runtime.set_media_expanded(true),
+            DesktopEvent::MediaCollapse => runtime.set_media_expanded(false),
         }
         true
     });
@@ -552,6 +566,7 @@ fn media_indicator(
     line: PixelRect,
     dpi: f32,
     work: PixelRect,
+    expanded: bool,
 ) -> MediaIndicator {
     let unit = settings.typography.date_size * settings.layout.scale;
     let px = dpi / 96.0;
@@ -566,15 +581,75 @@ fn media_indicator(
     let lowest = (work.y + work.height - side).max(work.y);
     let y = (line.y + (line.height - side) / 2).clamp(work.y, lowest);
     let a = &settings.appearance;
+    let bounds = PixelRect {
+        x,
+        y,
+        width: side,
+        height: side,
+    };
+    let panel = placeholder_panel(settings);
+    let panel_size = (
+        (MEDIA_PANEL_SIZE.0 * panel.scale * px).round() as i32,
+        (MEDIA_PANEL_SIZE.1 * panel.scale * px).round() as i32,
+    );
     MediaIndicator {
-        bounds: PixelRect {
-            x,
-            y,
-            width: side,
-            height: side,
-        },
+        bounds,
         glyph_size: unit * INDICATOR_GLYPH,
         rgba: rgba(a.date_color, a.date_opacity),
+        panel_bounds: panel_bounds(bounds, panel_size, gap, work),
+        panel,
+        expanded,
+    }
+}
+
+/// Where the media panel opens: below the indicator, right edges lined up,
+/// kept inside the work area sideways; above the indicator when there's no
+/// room below (a clock docked at the bottom of the screen).
+fn panel_bounds(
+    indicator: PixelRect,
+    (width, height): (i32, i32),
+    gap: i32,
+    work: PixelRect,
+) -> PixelRect {
+    let rightmost = (work.x + work.width - width).max(work.x);
+    let x = (indicator.x + indicator.width - width).clamp(work.x, rightmost);
+    let below = indicator.y + indicator.height + gap;
+    let y = if below + height <= work.y + work.height {
+        below
+    } else {
+        (indicator.y - gap - height).max(work.y)
+    };
+    PixelRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// The date size the media panel's layout is designed at (its scale 1.0).
+const DESIGN_DATE_SIZE: f32 = 18.0;
+
+/// Placeholder panel content, styled from the clock's settings: the title and
+/// controls in the time's colour, artist and app in the date's, on the
+/// background colour at the window opacity.
+// shortcut: placeholder track for Chronos Media Phase 2 (`CHRONOS_MEDIA_MOCK`);
+// real sessions replace it in Phase 4.
+fn placeholder_panel(settings: &Settings) -> MediaPanel {
+    let t = &settings.typography;
+    let a = &settings.appearance;
+    MediaPanel {
+        title: "A placeholder track with a long title, to show trimming".to_owned(),
+        artist: Some("Chronos".to_owned()),
+        app: "Media Player".to_owned(),
+        progress: Some((Duration::from_secs(84), Duration::from_secs(238))),
+        playing: true,
+        family: t.date_font.clone(),
+        weight: t.date_weight,
+        text_rgba: rgba(a.time_color, 1.0),
+        secondary_rgba: rgba(a.date_color, 1.0),
+        background_rgba: rgba(a.background_color, a.window_opacity),
+        scale: t.date_size * settings.layout.scale / DESIGN_DATE_SIZE,
     }
 }
 
@@ -804,7 +879,7 @@ mod tests {
             width: 300,
             height: 30,
         };
-        let indicator = media_indicator(&settings, date, 144.0, WORK);
+        let indicator = media_indicator(&settings, date, 144.0, WORK, false);
         // 32 DIPs × 1.5, 12 DIPs gap × 1.5, vertically centred on the line.
         assert_eq!(indicator.bounds.width, 49);
         assert_eq!(indicator.bounds.height, 49);
@@ -823,9 +898,59 @@ mod tests {
             width: 200,
             height: 20,
         };
-        let indicator = media_indicator(&settings, date, 96.0, WORK);
+        let indicator = media_indicator(&settings, date, 96.0, WORK, false);
         assert_eq!(indicator.bounds.x, 1700 - 8 - 32);
         assert_eq!(indicator.bounds.y, 0); // clamped into the work area
+    }
+
+    #[test]
+    fn media_panel_opens_below_with_right_edges_lined_up() {
+        let indicator = PixelRect {
+            x: 1500,
+            y: 100,
+            width: 32,
+            height: 32,
+        };
+        let panel = panel_bounds(indicator, (320, 180), 8, WORK);
+        assert_eq!((panel.x, panel.y), (1532 - 320, 140));
+        // Near the left edge: kept on screen.
+        let left = PixelRect {
+            x: 100,
+            ..indicator
+        };
+        assert_eq!(panel_bounds(left, (320, 180), 8, WORK).x, 0);
+    }
+
+    #[test]
+    fn media_panel_opens_upward_when_there_is_no_room_below() {
+        let indicator = PixelRect {
+            x: 1500,
+            y: 950,
+            width: 32,
+            height: 32,
+        };
+        let panel = panel_bounds(indicator, (320, 180), 8, WORK);
+        assert_eq!(panel.y, 950 - 8 - 180);
+    }
+
+    #[test]
+    fn media_panel_scales_with_the_date_and_keeps_its_place() {
+        let settings = Settings::default();
+        let date = PixelRect {
+            x: 1000,
+            y: 150,
+            width: 300,
+            height: 30,
+        };
+        let closed = media_indicator(&settings, date, 144.0, WORK, false);
+        let open = media_indicator(&settings, date, 144.0, WORK, true);
+        // 320 × 184 DIPs at 150%; opening changes nothing but `expanded`.
+        assert_eq!(
+            (closed.panel_bounds.width, closed.panel_bounds.height),
+            (480, 276)
+        );
+        assert_eq!(closed.panel_bounds, open.panel_bounds);
+        assert!(open.expanded && !closed.expanded);
     }
 
     #[test]

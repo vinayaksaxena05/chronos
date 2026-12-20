@@ -22,8 +22,9 @@ use ::windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
 };
 use ::windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionSurface, IDCompositionTarget,
-    IDCompositionVisual,
+    DCompositionCreateDevice, IDCompositionAnimation, IDCompositionDevice,
+    IDCompositionEffectGroup, IDCompositionRectangleClip, IDCompositionSurface,
+    IDCompositionTarget, IDCompositionVisual,
 };
 use ::windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -42,6 +43,8 @@ use chronos::settings::{HorizontalAlign, VerticalAlign};
 
 use super::super::{DesktopScene, TextStyle};
 use super::desktop_window::PixelRect;
+use super::media_panel;
+use super::media_window::MediaPanel;
 
 /// Space kept clear around the text, in DIPs (points).
 const MARGIN: f32 = 8.0;
@@ -54,6 +57,9 @@ const MIN_FIT_SIZE: f32 = 4.0;
 const GROW_HYSTERESIS: f32 = 1.05;
 /// "MusicNote" in Segoe Fluent Icons and Segoe MDL2 Assets.
 const MUSIC_NOTE: &str = "\u{EC4F}";
+/// How long the media panel takes to open and to close.
+pub(super) const PANEL_EXPAND_SECONDS: f64 = 0.22;
+pub(super) const PANEL_COLLAPSE_SECONDS: f64 = 0.16;
 
 /// Draws a `DesktopScene` into a window through DirectComposition, and the
 /// media indicator into a second window with the same devices.
@@ -62,7 +68,7 @@ pub struct Compositor {
     surface: Option<SizedSurface>,
     visual: IDCompositionVisual,
     _target: IDCompositionTarget,
-    indicator: Option<Layer>,
+    media: Option<MediaLayer>,
     composition: IDCompositionDevice,
     context: ID2D1DeviceContext,
     dwrite: IDWriteFactory,
@@ -76,11 +82,21 @@ pub struct Compositor {
     icon_font: &'static str,
 }
 
-/// A second window's composition target and content.
-struct Layer {
-    surface: Option<SizedSurface>,
-    visual: IDCompositionVisual,
+/// The media window's composition: the indicator and the panel, each a visual
+/// of its own under one root. The panel's clip and opacity are what the
+/// open/close animation changes.
+struct MediaLayer {
+    indicator: Content,
+    panel: Content,
+    panel_clip: IDCompositionRectangleClip,
+    panel_effect: IDCompositionEffectGroup,
+    _root: IDCompositionVisual,
     _target: IDCompositionTarget,
+}
+
+struct Content {
+    visual: IDCompositionVisual,
+    surface: Option<SizedSurface>,
 }
 
 struct SizedSurface {
@@ -149,7 +165,7 @@ impl Compositor {
                 surface: None,
                 visual,
                 _target: target,
-                indicator: None,
+                media: None,
                 composition,
                 context,
                 dwrite,
@@ -252,29 +268,50 @@ impl Compositor {
         self.last_line
     }
 
-    /// Binds a second composition target to `hwnd`, for the media indicator.
-    pub fn attach_indicator(&mut self, hwnd: HWND) -> Result<()> {
+    /// Binds a second composition target to `hwnd`, the media window: a root
+    /// visual holding the indicator and the panel. The panel starts hidden
+    /// (fully clipped and transparent).
+    pub fn attach_media(&mut self, hwnd: HWND) -> Result<()> {
         // SAFETY: COM calls on owned objects and our own window.
         unsafe {
             let target = self.composition.CreateTargetForHwnd(hwnd, true)?;
-            let visual = self.composition.CreateVisual()?;
-            target.SetRoot(&visual)?;
-            self.indicator = Some(Layer {
-                surface: None,
-                visual,
+            let root = self.composition.CreateVisual()?;
+            target.SetRoot(&root)?;
+            let indicator = self.composition.CreateVisual()?;
+            root.AddVisual(&indicator, true, None)?;
+            let panel = self.composition.CreateVisual()?;
+            let panel_clip = self.composition.CreateRectangleClip()?;
+            let panel_effect = self.composition.CreateEffectGroup()?;
+            panel_effect.SetOpacity2(0.0)?;
+            panel.SetClip(&panel_clip)?;
+            panel.SetEffect(&panel_effect)?;
+            root.AddVisual(&panel, true, None)?;
+            self.composition.Commit()?;
+            self.media = Some(MediaLayer {
+                indicator: Content {
+                    visual: indicator,
+                    surface: None,
+                },
+                panel: Content {
+                    visual: panel,
+                    surface: None,
+                },
+                panel_clip,
+                panel_effect,
+                _root: root,
                 _target: target,
             });
         }
         Ok(())
     }
 
-    /// Releases the indicator's target (before its window is destroyed).
-    pub fn detach_indicator(&mut self) {
-        self.indicator = None;
+    /// Releases the media window's target (before its window is destroyed).
+    pub fn detach_media(&mut self) {
+        self.media = None;
     }
 
     /// Draws the media indicator: a music-note glyph of `glyph_size` DIPs,
-    /// centred in its `side`×`side` pixel window, in `rgba`.
+    /// centred in a `side`×`side` pixel square, in `rgba`.
     pub fn draw_indicator(
         &mut self,
         side: u32,
@@ -284,20 +321,20 @@ impl Compositor {
     ) -> Result<()> {
         let side = side.max(1);
         let layout = self.glyph_layout(side as f32 * 96.0 / dpi, glyph_size)?;
-        let Some(layer) = &mut self.indicator else {
+        let Some(media) = &mut self.media else {
             return Ok(());
         };
         ensure_surface(
             &self.composition,
-            &layer.visual,
-            &mut layer.surface,
+            &media.indicator.visual,
+            &mut media.indicator.surface,
             side,
             side,
         )?;
-        let Some(Layer {
-            surface: Some(surface),
-            ..
-        }) = &self.indicator
+        let Some(surface) = self
+            .media
+            .as_ref()
+            .and_then(|m| m.indicator.surface.as_ref())
         else {
             return Ok(());
         };
@@ -315,6 +352,118 @@ impl Compositor {
             }
             Ok(())
         })
+    }
+
+    /// Draws the expanded panel into a `width`×`height` pixel surface. Only
+    /// needed when its content or size changes: opening and closing just
+    /// animate the existing drawing.
+    pub fn draw_panel(
+        &mut self,
+        width: u32,
+        height: u32,
+        dpi: f32,
+        panel: &MediaPanel,
+    ) -> Result<()> {
+        let Some(media) = &mut self.media else {
+            return Ok(());
+        };
+        ensure_surface(
+            &self.composition,
+            &media.panel.visual,
+            &mut media.panel.surface,
+            width.max(1),
+            height.max(1),
+        )?;
+        let Some(surface) = self.media.as_ref().and_then(|m| m.panel.surface.as_ref()) else {
+            return Ok(());
+        };
+        // SAFETY: `paint` runs inside draw_into's open draw.
+        self.draw_into(&surface.surface, dpi, |context| unsafe {
+            media_panel::paint(context, &self.dwrite, self.icon_font, panel)
+        })
+    }
+
+    /// Where the indicator and the panel sit inside the media window, in pixels.
+    pub fn set_media_offsets(&self, indicator: (i32, i32), panel: (i32, i32)) -> Result<()> {
+        let Some(media) = &self.media else {
+            return Ok(());
+        };
+        // SAFETY: COM calls on owned objects.
+        unsafe {
+            media.indicator.visual.SetOffsetX2(indicator.0 as f32)?;
+            media.indicator.visual.SetOffsetY2(indicator.1 as f32)?;
+            media.panel.visual.SetOffsetX2(panel.0 as f32)?;
+            media.panel.visual.SetOffsetY2(panel.1 as f32)?;
+            self.composition.Commit()
+        }
+    }
+
+    /// Opens or closes the panel (`size` in pixels): its clip grows from the
+    /// indicator's side (downward, or upward when the panel is above) while it
+    /// fades in, or the reverse. DirectComposition runs the animation, so
+    /// Chronos draws nothing per frame. `animate` false (Windows' "Animation
+    /// effects" off) switches instantly.
+    pub fn show_panel(
+        &self,
+        expanded: bool,
+        size: (f32, f32),
+        upward: bool,
+        animate: bool,
+    ) -> Result<()> {
+        let Some(media) = &self.media else {
+            return Ok(());
+        };
+        let (width, height) = size;
+        let (from, to, seconds) = if expanded {
+            (0.0, 1.0, PANEL_EXPAND_SECONDS)
+        } else {
+            (1.0, 0.0, PANEL_COLLAPSE_SECONDS)
+        };
+        let clip = &media.panel_clip;
+        // SAFETY: COM calls on owned objects.
+        unsafe {
+            clip.SetLeft2(0.0)?;
+            clip.SetRight2(width)?;
+            if animate {
+                let reveal = self.ease_out(from * height, to * height, seconds)?;
+                if upward {
+                    clip.SetBottom2(height)?;
+                    let top = self.ease_out((1.0 - from) * height, (1.0 - to) * height, seconds)?;
+                    clip.SetTop(&top)?;
+                } else {
+                    clip.SetTop2(0.0)?;
+                    clip.SetBottom(&reveal)?;
+                }
+                media
+                    .panel_effect
+                    .SetOpacity(&self.ease_out(from, to, seconds)?)?;
+            } else {
+                clip.SetTop2(if upward { (1.0 - to) * height } else { 0.0 })?;
+                clip.SetBottom2(if upward { height } else { to * height })?;
+                media.panel_effect.SetOpacity2(to)?;
+            }
+            self.composition.Commit()
+        }
+    }
+
+    /// An ease-out cubic from `from` to `to` over `seconds`:
+    /// `from + Δ·(1 − (1 − t)³)`, which is exactly one cubic segment.
+    fn ease_out(&self, from: f32, to: f32, seconds: f64) -> Result<IDCompositionAnimation> {
+        let delta = to - from;
+        let t = seconds as f32;
+        // SAFETY: COM calls on an owned object.
+        unsafe {
+            let animation = self.composition.CreateAnimation()?;
+            animation.AddCubic(
+                0.0,
+                from,
+                3.0 * delta / t,
+                -3.0 * delta / (t * t),
+                delta / (t * t * t),
+            )?;
+            animation.End(seconds, to)?;
+            Ok(animation)
+        }
     }
 
     /// The music-note glyph, centred in a `side`×`side` DIP box.
