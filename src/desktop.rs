@@ -270,6 +270,17 @@ impl DesktopRuntime {
         }
         self.engine
             .set_options(self.settings.clock.format_options());
+        // Media turned on or off: start the worker, or stop it (that waits up
+        // to half a second) and forget what it reported.
+        match (self.settings.desktop.show_media, self.media.is_some()) {
+            (true, false) => self.media = MediaWorker::start(),
+            (false, true) => {
+                self.media = None;
+                self.snapshot = MediaSnapshot::default();
+                self.media_pinned = None;
+            }
+            _ => {}
+        }
         if let Some(bounds) = clock_bounds(&self.settings) {
             self.clock.set_bounds(bounds);
         }
@@ -337,6 +348,12 @@ pub fn run(startup: Startup) -> Outcome {
         Ok(clock) => clock,
         Err(error) => return Outcome::Fallback(error.to_string()),
     };
+    let media = startup
+        .settings
+        .desktop
+        .show_media
+        .then(MediaWorker::start)
+        .flatten();
     let layout = clock.layout();
     let runtime = Rc::new(RefCell::new(DesktopRuntime {
         engine: ClockEngine::new(startup.settings.clock.format_options()),
@@ -349,7 +366,7 @@ pub fn run(startup: Startup) -> Outcome {
         lost: None,
         reattach_due: false,
         retry_delay: FIRST_RETRY,
-        media: MediaWorker::start(),
+        media,
         snapshot: MediaSnapshot::default(),
         media_shown: None,
         media_progress: None,

@@ -227,7 +227,7 @@ The spec's `src/renderer/media_*.rs` (egui) and its eight `src/media/*` modules 
 enabled = true          # nothing shows without a media session; false removes the feature
 ```
 
-Everything else is inherited from the existing appearance settings: date font and weight, time and date colours and opacities, scale, and dock position (which decides up or down). The panel background uses the existing `background_color` with its own `appearance.media_opacity` (added in Phase 6b at the user's request; Settings → Appearance → "Media panel"). Its text colours are chosen to read on that background, not taken from the clock. Phase 7 added `desktop.media_panel = "hover" | "always"` (Settings → Desktop → "Media panel"), also at the user's request.
+Everything else is inherited from the existing appearance settings: date font and weight, time and date colours and opacities, scale, and dock position (which decides up or down). The panel background uses the existing `background_color` with its own `appearance.media_opacity` (added in Phase 6b at the user's request; Settings → Appearance → "Media panel"). Its text colours are chosen to read on that background, not taken from the clock. Phase 7 added `desktop.media_panel = "hover" | "always"` (Settings → Desktop → "Media panel"), also at the user's request. Phase 8 added the planned on/off switch as `desktop.show_media`, and gathered all three in Settings → Desktop → "Media" (§19).
 
 **Scope:** v1.0.0 is **desktop mode only**. Window mode (the eframe fallback) shows no media.
 
@@ -701,3 +701,37 @@ every second as when hovered.
   so far. If one appears, both share an app id, and switching treats them as one.
 - **CPU with "always" while music plays:** the panel redraws once a second. Not measured
   yet; that belongs to the Phase 9 performance run.
+
+## 19. Phase 8 results: media settings
+
+**What the spec asked:** media settings in the existing settings window, saved and loaded correctly.
+
+**Settings, all in Settings → Desktop → "Media":**
+
+| Control | Config key | Default |
+|---|---|---|
+| Show what's playing beside the clock | `desktop.show_media` (new) | `true` |
+| Panel: On hover / Always | `desktop.media_panel` (Phase 7) | `"hover"` |
+| Panel opacity | `appearance.media_opacity` (Phase 6b; moved here from the Appearance tab) | `0.9` |
+
+- **Off means off:** `show_media = false` stops the media worker. Chronos then reads no media
+  sessions at all, and the note and panel go away. Turning it back on starts a new worker.
+  Stopping waits up to half a second on the UI thread, once.
+- **The opacity's config key stays** under `[appearance]`, so files from v1.0.2 load unchanged.
+  No migration is needed.
+- **The panel's colour** stays the Appearance tab's Background colour; the Media group says so.
+- **Panel and opacity rows** are greyed out while media is off.
+
+**Verified on Windows 11 build 26300**, in the test copy's Settings window, with Spotify and Edge running:
+
+| Check | Result |
+|---|---|
+| The Media group in the Desktop tab | ✅ Shown below "Move clock…"; the tab scrolls to it |
+| Always, chosen in Settings | ✅ The panel opened at once |
+| Show what's playing: off | ✅ Note and panel gone; Panel and opacity rows greyed out |
+| ... and on again | ✅ Note and "always" panel back within 2 s, on the same Edge video |
+| Saved to the config file | ✅ `show_media = true`, `media_panel = "always"`, `media_opacity = 0.9` |
+| Tests | ✅ 146 pass (+1: media settings round-trip, a v1.0.2 file loads with defaults, a typo resets only its own key); clippy clean |
+
+**Not checked yet:** the opacity slider dragged on screen (the setting is unit-tested), and
+starting Chronos with `show_media = false` (same code path as turning it off).

@@ -381,3 +381,36 @@ fn desktop_placement_round_trips_including_the_monitor() {
     assert_eq!(loaded, s);
     assert!(issues.is_empty(), "{issues:?}");
 }
+
+#[test]
+fn media_settings_round_trip_and_older_files_still_load() {
+    let mut s = Settings::default();
+    s.desktop.show_media = false;
+    s.desktop.media_panel = chronos::settings::MediaPanelMode::Always;
+    s.appearance.media_opacity = 0.4;
+    let text = to_toml(&s).expect("serialize");
+    assert!(text.contains("media_panel = \"always\""), "{text}");
+    let (loaded, issues) = parse_ok(&text);
+    assert_eq!(loaded, s);
+    assert!(issues.is_empty(), "{issues:?}");
+
+    // A v1.0.2 file: media_opacity, but no show_media or media_panel yet.
+    let (old, issues) =
+        parse_ok("[appearance]\nmedia_opacity = 0.5\n\n[desktop]\nmargin_x = 10.0\n");
+    assert!(old.desktop.show_media);
+    assert_eq!(
+        old.desktop.media_panel,
+        chronos::settings::MediaPanelMode::Hover
+    );
+    assert_eq!(old.appearance.media_opacity, 0.5);
+    assert!(issues.is_empty(), "{issues:?}");
+
+    // A typo resets only that value.
+    let (typo, issues) = parse_ok("[desktop]\nmedia_panel = \"sometimes\"\nshow_media = false\n");
+    assert_eq!(
+        typo.desktop.media_panel,
+        chronos::settings::MediaPanelMode::Hover
+    );
+    assert!(!typo.desktop.show_media);
+    assert!(!issues.is_empty());
+}

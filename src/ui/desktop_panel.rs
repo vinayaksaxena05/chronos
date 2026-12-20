@@ -6,6 +6,8 @@ use eframe::egui;
 
 use chronos::settings::{DOCK_MARGIN_RANGE, DesktopSettings, DockPosition, MediaPanelMode};
 
+use super::appearance_panel::opacity_slider;
+
 const GRID_SPACING: [f32; 2] = [24.0, 8.0];
 
 /// Read-only facts about the desktop integration.
@@ -30,9 +32,12 @@ pub enum DesktopAction {
     Reposition,
 }
 
+/// `media_opacity` is `appearance.media_opacity`: it lives with the colours in
+/// the config, but is set here with the rest of the media panel.
 pub fn desktop_section(
     ui: &mut egui::Ui,
     desktop: &mut DesktopSettings,
+    media_opacity: &mut f32,
     info: &DesktopInfo<'_>,
 ) -> Option<DesktopAction> {
     let mut action = None;
@@ -62,6 +67,8 @@ pub fn desktop_section(
             if placement(ui, desktop, info.monitors) {
                 action = Some(DesktopAction::Reposition);
             }
+            ui.add_space(16.0);
+            media_group(ui, desktop, media_opacity);
         }
         (true, false) => {
             let reason = info
@@ -139,17 +146,6 @@ fn placement(
                 "When you drop the clock near a corner, edge or the centre, it docks there.",
             );
             ui.end_row();
-
-            ui.label("Media panel");
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut desktop.media_panel, MediaPanelMode::Hover, "On hover")
-                    .on_hover_text(
-                        "Opens while the pointer rests on the music note beside the clock.",
-                    );
-                ui.radio_value(&mut desktop.media_panel, MediaPanelMode::Always, "Always")
-                    .on_hover_text("Stays open whenever an app is playing or paused.");
-            });
-            ui.end_row();
         });
     ui.add_space(8.0);
     if ui
@@ -162,6 +158,39 @@ fn placement(
         reposition = true;
     }
     reposition
+}
+
+/// What's playing: on or off, when the panel shows, and its opacity.
+fn media_group(ui: &mut egui::Ui, desktop: &mut DesktopSettings, opacity: &mut f32) {
+    ui.strong("Media");
+    ui.checkbox(
+        &mut desktop.show_media,
+        "Show what's playing beside the clock",
+    )
+    .on_hover_text(
+        "A music note appears next to the clock while an app plays media; its panel shows \
+             the track, artwork and controls. Off: Chronos doesn't read Windows' media at all.",
+    );
+    ui.add_enabled_ui(desktop.show_media, |ui| {
+        egui::Grid::new("desktop_media")
+            .num_columns(2)
+            .spacing(GRID_SPACING)
+            .show(ui, |ui| {
+                ui.label("Panel");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut desktop.media_panel, MediaPanelMode::Hover, "On hover")
+                        .on_hover_text("Opens while the pointer rests on the music note.");
+                    ui.radio_value(&mut desktop.media_panel, MediaPanelMode::Always, "Always")
+                        .on_hover_text("Stays open whenever an app is playing or paused.");
+                });
+                ui.end_row();
+
+                ui.label("Panel opacity");
+                opacity_slider(ui, opacity);
+                ui.end_row();
+            });
+        ui.weak("The panel's colour is the Background colour under Appearance.");
+    });
 }
 
 fn monitor_picker(ui: &mut egui::Ui, chosen: &mut Option<String>, monitors: &[(String, String)]) {

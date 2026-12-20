@@ -592,8 +592,14 @@ mod tests {
         assert_eq!(slider_fraction(SIZE.0 + 50.0), 1.0);
         // The switcher's arrows, at the end of the app row; the count between them isn't one.
         let middle = SWITCH_Y + 8.0;
-        assert_eq!(hit(SWITCH_LEFT + ARROW / 2.0, middle), Some(Hit::Switch(-1)));
-        assert_eq!(hit(SIZE.0 - PAD - ARROW / 2.0, middle), Some(Hit::Switch(1)));
+        assert_eq!(
+            hit(SWITCH_LEFT + ARROW / 2.0, middle),
+            Some(Hit::Switch(-1))
+        );
+        assert_eq!(
+            hit(SIZE.0 - PAD - ARROW / 2.0, middle),
+            Some(Hit::Switch(1))
+        );
         assert_eq!(hit(SWITCH_LEFT + ARROW + COUNT / 2.0, middle), None);
     }
 }

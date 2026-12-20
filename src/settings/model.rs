@@ -52,6 +52,9 @@ pub struct DesktopSettings {
     /// After repositioning, dock to the nearest position when the clock is
     /// dropped close to it.
     pub snap_to_edges: bool,
+    /// Show what's playing beside the clock, from Windows' media sessions.
+    /// Off: Chronos doesn't read them at all.
+    pub show_media: bool,
     /// When the media panel (what's playing) shows: on hovering the music
     /// note beside the clock, or always.
     pub media_panel: MediaPanelMode,

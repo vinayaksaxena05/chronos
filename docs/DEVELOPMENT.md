@@ -130,6 +130,7 @@ margin_y = 32.0
 custom_x = 0.0                 # for "custom": offset from the monitor's work area
 custom_y = 0.0
 snap_to_edges = true
+show_media = true              # false: no media indicator, no access to media sessions
 media_panel = "hover"          # hover or always: when the media panel shows
 ```
 

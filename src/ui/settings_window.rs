@@ -199,8 +199,12 @@ pub fn contents(
         }
         SettingsTab::Layout => appearance_panel::layout_section(ui, &mut settings.layout),
         SettingsTab::Desktop => {
-            event.desktop =
-                desktop_panel::desktop_section(ui, &mut settings.desktop, &info.desktop);
+            event.desktop = desktop_panel::desktop_section(
+                ui,
+                &mut settings.desktop,
+                &mut settings.appearance.media_opacity,
+                &info.desktop,
+            );
         }
         SettingsTab::Behaviour => {
             event.set_launch_at_startup = behaviour_panel::behaviour_section(

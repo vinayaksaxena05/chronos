@@ -202,11 +202,6 @@ pub fn appearance_section(
                 opacity_slider(ui, &mut appearance.window_opacity);
             });
             ui.end_row();
-
-            ui.label("Media panel");
-            ui.label("");
-            opacity_slider(ui, &mut appearance.media_opacity);
-            ui.end_row();
         });
 
     ui.add_space(8.0);
@@ -229,7 +224,7 @@ fn color_button(ui: &mut egui::Ui, colour: &mut Rgb) {
 }
 
 /// Edits a 0.0–1.0 value as a whole-number percentage.
-fn opacity_slider(ui: &mut egui::Ui, value: &mut f32) {
+pub(crate) fn opacity_slider(ui: &mut egui::Ui, value: &mut f32) {
     percent_slider(ui, value, OPACITY_RANGE);
 }
 
