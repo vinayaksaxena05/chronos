@@ -24,18 +24,23 @@ use ::windows::Win32::Graphics::Gdi::{
 };
 use ::windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use ::windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    ReleaseCapture, SetCapture, TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use ::windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GWLP_USERDATA, HWND_TOP, IDC_ARROW, KillTimer, LoadCursorW,
     MA_NOACTIVATE, RegisterClassExW, SWP_NOACTIVATE, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_EX_NOACTIVATE, WS_VISIBLE,
+    WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_TIMER,
+    WNDCLASSEXW, WS_CHILD, WS_EX_NOACTIVATE, WS_VISIBLE,
 };
 use ::windows::core::{Result, w};
 
-use chronos::media::Artwork;
+use chronos::media::{Artwork, MediaButton};
 
-use super::desktop_window::{MEDIA_COLLAPSE_TIMER, MEDIA_EXPAND_TIMER, PixelRect, on_timer};
+use super::super::DesktopEvent;
+use super::desktop_window::{
+    MEDIA_COLLAPSE_TIMER, MEDIA_EXPAND_TIMER, PixelRect, deliver, on_timer,
+};
+use super::media_panel::{self, Hit};
 
 // From WinUser.h; the `windows` crate files them under UI::Controls, a
 // feature this app doesn't otherwise need.
@@ -56,6 +61,12 @@ thread_local! {
     /// The indicator's rectangle in window coordinates: the region while
     /// collapsed.
     static COLLAPSED_REGION: Cell<RECT> = const { Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }) };
+    /// The panel's rectangle in window coordinates, while it takes input.
+    static PANEL_REGION: Cell<Option<RECT>> = const { Cell::new(None) };
+    /// The button pressed and not yet released: a click needs both on it.
+    static PRESSED: Cell<Option<MediaButton>> = const { Cell::new(None) };
+    /// While the slider is dragged: the last fraction sent.
+    static SEEKING: Cell<Option<f32>> = const { Cell::new(None) };
 }
 
 /// What the media indicator and its panel show, and where.
@@ -85,6 +96,10 @@ pub struct MediaPanel {
     /// The track's artwork; a placeholder tile when `None`.
     pub artwork: Option<Arc<Artwork>>,
     pub playing: bool,
+    /// Which of previous, play/pause and next the app allows now.
+    pub buttons: [bool; 3],
+    /// Whether the app allows seeking: the slider shows its dot.
+    pub seekable: bool,
     /// Font family and weight for the panel's text (the date's).
     pub family: String,
     pub weight: u16,
@@ -159,6 +174,7 @@ pub(super) fn place(hwnd: HWND, bounds: PixelRect, owner_origin: (i32, i32)) {
 /// so the collapse animation isn't cut off by the region.
 pub(super) fn set_shape(hwnd: HWND, indicator: RECT, panel: Option<RECT>, shrink_after_ms: u32) {
     COLLAPSED_REGION.set(indicator);
+    PANEL_REGION.set(panel);
     // SAFETY: our own window and timer id.
     unsafe {
         let _ = KillTimer(Some(hwnd), REGION_TIMER);
@@ -200,6 +216,47 @@ unsafe fn apply_region(hwnd: HWND, rects: &[RECT]) {
     }
 }
 
+/// A mouse message's position, in window coordinates.
+fn point(lparam: LPARAM) -> (i32, i32) {
+    // Signed 16-bit halves: negative left of or above the window (captured).
+    let word = |shift: u32| i32::from((lparam.0 >> shift) as u16 as i16);
+    (word(0), word(16))
+}
+
+/// `point` in the panel's layout (DIPs at scale 1.0 from its top-left), or
+/// `None` while the panel is closed.
+fn on_panel((x, y): (i32, i32)) -> Option<(f32, f32)> {
+    let panel = PANEL_REGION.get()?;
+    let k = (panel.right - panel.left) as f32 / media_panel::SIZE.0;
+    (k > 0.0).then(|| ((x - panel.left) as f32 / k, (y - panel.top) as f32 / k))
+}
+
+fn contains(rect: RECT, (x, y): (i32, i32)) -> bool {
+    (rect.left..rect.right).contains(&x) && (rect.top..rect.bottom).contains(&y)
+}
+
+/// Moves the slider to `x` (panel layout), when that changes the fraction.
+fn seek(hwnd: HWND, x: f32) {
+    let fraction = media_panel::slider_fraction(x);
+    if SEEKING.replace(Some(fraction)) != Some(fraction) {
+        send(
+            hwnd,
+            DesktopEvent::MediaSeek {
+                fraction,
+                done: false,
+            },
+        );
+    }
+}
+
+fn send(hwnd: HWND, event: DesktopEvent) {
+    // SAFETY: GWLP_USERDATA is the clock's handler (set in `create`) or 0
+    // (after `detach`).
+    if !unsafe { deliver(hwnd, event) } {
+        log::debug!("dropped {event:?}: the clock was busy");
+    }
+}
+
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
     msg: u32,
@@ -209,6 +266,73 @@ unsafe extern "system" fn window_proc(
     match msg {
         // Clicking never takes focus from the app in front.
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        // Dragging the slider: the pointer is captured, so this arrives even
+        // outside the window.
+        WM_MOUSEMOVE if SEEKING.get().is_some() => {
+            if let Some((x, _)) = on_panel(point(lparam)) {
+                seek(hwnd, x);
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            PRESSED.set(None);
+            let target = on_panel(point(lparam))
+                .and_then(|(x, y)| media_panel::hit(x, y).map(|hit| (x, hit)));
+            match target {
+                Some((_, Hit::Button(button))) => PRESSED.set(Some(button)),
+                Some((x, Hit::Slider)) => {
+                    // SAFETY: our own window, during its button press.
+                    unsafe { SetCapture(hwnd) };
+                    seek(hwnd, x);
+                }
+                None => {}
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let at = point(lparam);
+            if let Some(last) = SEEKING.take() {
+                let fraction = on_panel(at).map_or(last, |(x, _)| media_panel::slider_fraction(x));
+                // SAFETY: releases our own capture; SEEKING is already clear,
+                // so WM_CAPTURECHANGED does nothing more.
+                let _ = unsafe { ReleaseCapture() };
+                send(
+                    hwnd,
+                    DesktopEvent::MediaSeek {
+                        fraction,
+                        done: true,
+                    },
+                );
+                // Let go outside: no later mouse message will notice, so
+                // start closing here. Inside, the next move re-arms tracking.
+                TRACKING.set(false);
+                let panel = PANEL_REGION.get();
+                if !contains(COLLAPSED_REGION.get(), at) && !panel.is_some_and(|p| contains(p, at))
+                {
+                    // SAFETY: our own window and timer id.
+                    unsafe { SetTimer(Some(hwnd), MEDIA_COLLAPSE_TIMER, COLLAPSE_DELAY_MS, None) };
+                }
+            } else if let Some(button) = PRESSED.take() {
+                let over = on_panel(at).and_then(|(x, y)| media_panel::hit(x, y));
+                if over == Some(Hit::Button(button)) {
+                    send(hwnd, DesktopEvent::MediaButton(button));
+                }
+            }
+            return LRESULT(0);
+        }
+        // Capture taken away mid-drag (another window, Alt+Tab): finish there.
+        WM_CAPTURECHANGED => {
+            if let Some(fraction) = SEEKING.take() {
+                send(
+                    hwnd,
+                    DesktopEvent::MediaSeek {
+                        fraction,
+                        done: true,
+                    },
+                );
+            }
+            return LRESULT(0);
+        }
         WM_MOUSEMOVE if !TRACKING.get() => {
             let mut track = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -230,8 +354,11 @@ unsafe extern "system" fn window_proc(
         }
         WM_MOUSELEAVE => {
             TRACKING.set(false);
-            // SAFETY: our own window and timer id.
-            unsafe { SetTimer(Some(hwnd), MEDIA_COLLAPSE_TIMER, COLLAPSE_DELAY_MS, None) };
+            // Never close under a drag; letting go decides.
+            if SEEKING.get().is_none() {
+                // SAFETY: our own window and timer id.
+                unsafe { SetTimer(Some(hwnd), MEDIA_COLLAPSE_TIMER, COLLAPSE_DELAY_MS, None) };
+            }
             return LRESULT(0);
         }
         WM_TIMER if wparam.0 == REGION_TIMER => {

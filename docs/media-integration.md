@@ -388,7 +388,7 @@ centre, 175% scaling):
 - **Bottom-docked clocks:** the panel opens upward there and covers the clock's time
   while open (not yet seen on screen).
 - **Windows 10:** untested.
-- **Controls:** they don't act yet (Phase 6).
+- **Controls:** they act since Phase 6a (§16).
 
 ## 13. Phase 3 results: real players (GSMTC feasibility)
 
@@ -575,3 +575,45 @@ music note for every app. App names come from a short built-in list of common pl
   cache by a hash of the image bytes instead of the title;
 - covers from browsers (YouTube thumbnails in Edge), Phase 7 covers the multi-player
   tests.
+
+## 16. Phase 6a results: working controls and the seek slider
+
+**What changed:**
+
+- **Buttons:** previous, play/pause and next send commands to the shown app.
+  - Play/pause sends the specific command (Play or Pause). It falls back to the
+    toggle only when the app offers nothing else, because Spotify ignores the toggle (§13).
+  - A click fires on release, and only over the same button.
+  - Buttons the app doesn't allow are drawn faint and send nothing.
+- **Seek slider:** the progress bar has a dot.
+  - Pressing or dragging moves it live. While dragging, the mouse is captured, so the drag can leave the panel.
+  - The panel doesn't close during a drag. Letting go outside starts the usual close delay.
+  - On release Chronos asks the app to seek and shows the new position at once.
+- **Refused commands:** if the app refuses, the worker republishes its snapshot, so the
+  panel snaps back to the truth.
+- **Edge's fake length:** a timeline length of 2^32 s (some Edge videos) counts as
+  unknown, so no progress bar or slider is shown for it.
+
+**How:** the window hit-tests in the panel's layout units (`media_panel::hit`, shared with
+the drawing code). It sends `DesktopEvent::MediaButton` / `MediaSeek` to the controller.
+The controller picks the command (`MediaSession::command_for`, `seek_target`) and sends it
+to the worker (`MediaWorker::send`). The worker calls the session's `Try…Async`.
+
+**Verified on Windows 11 build 26300**, with a YouTube video in Edge:
+
+| Check | Result |
+|---|---|
+| Pause, then play | ✅ The video paused and resumed; the icon followed |
+| Click on the slider ahead / back | ✅ Edge jumped to 9:19 and back to 7:19; its own timeline agreed (lister) |
+| Greyed previous (Edge allows none here) | ✅ Nothing sent, nothing logged |
+| Edge cover and artist | ✅ The thumbnail and channel name showed (Edge gives them only for some videos) |
+| Tests | ✅ 142 pass (+3: button commands, seek limits, hit-testing); clippy clean |
+
+**Not checked yet:**
+
+- **Dragging the dot:** the test tool can't move the mouse with the button held over the desktop.
+  Clicking on the slider runs the same press and release code.
+- **Next and previous on Spotify:** same path as play/pause, just another `Try…Async`.
+- **Redraw cost while dragging:** one panel redraw per mouse move that changes the fraction.
+- **A hung player:** a command waits for the app's answer on the worker thread. An app that
+  never answers stalls media updates. Quitting still works (the shutdown wait is bounded).

@@ -651,7 +651,7 @@ pub(super) fn on_timer(hwnd: HWND, id: usize) -> bool {
 ///
 /// # Safety
 /// `hwnd`'s GWLP_USERDATA must be 0 or a live `*mut Handler`.
-unsafe fn deliver(hwnd: HWND, event: DesktopEvent) -> bool {
+pub(super) unsafe fn deliver(hwnd: HWND, event: DesktopEvent) -> bool {
     // SAFETY: see above; set in `create` / `create_overlay`, cleared before
     // the handler is freed.
     let handler = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Handler;

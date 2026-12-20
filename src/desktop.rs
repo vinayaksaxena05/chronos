@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use chronos::clock::{self, ClockData, ClockEngine};
-use chronos::media::{self, MediaSession, MediaSnapshot, PlaybackState};
+use chronos::media::{self, MediaButton, MediaCommand, MediaSession, MediaSnapshot, PlaybackState};
 use chronos::settings::{
     self as config, Area, ConfigStore, DesktopSettings, DockPosition, Rgb, SAVE_DELAY, Settings,
 };
@@ -77,6 +77,9 @@ struct DesktopRuntime {
     media_progress: Option<(Duration, Duration)>,
     /// Whether the media panel is open (the pointer rested on the indicator).
     media_expanded: bool,
+    /// Where the seek slider is being dragged to, shown instead of the
+    /// playback position until it is let go.
+    media_drag: Option<Duration>,
 }
 
 impl DesktopRuntime {
@@ -125,18 +128,25 @@ impl DesktopRuntime {
         let session = media::choose(&self.snapshot, self.media_shown.as_deref())
             .and_then(|index| self.snapshot.sessions.get(index))
             .cloned();
-        self.media_shown = session.as_ref().map(|s| s.app_id.clone());
+        let shown = session.as_ref().map(|s| s.app_id.clone());
+        if shown != self.media_shown {
+            self.media_drag = None;
+            self.media_shown = shown;
+        }
         let Some(session) = session else {
             self.media_expanded = false;
             self.clock.set_media_indicator(None);
             return;
         };
         if self.media_expanded {
-            // Whole seconds: the times show no more, and the panel is redrawn
-            // at most once a second.
-            self.media_progress = session
-                .progress_at(SystemTime::now())
-                .map(|(position, end)| (Duration::from_secs(position.as_secs()), end));
+            self.media_progress = match (self.media_drag, session.length()) {
+                (Some(at), Some(end)) => Some((at, end)),
+                // Whole seconds: the times show no more, and the panel is
+                // redrawn at most once a second.
+                _ => session
+                    .progress_at(SystemTime::now())
+                    .map(|(position, end)| (Duration::from_secs(position.as_secs()), end)),
+            };
         }
         let panel = media_panel(&self.settings, &session, self.media_progress);
         let wanted = self.clock.text_line().and_then(|line| {
@@ -167,8 +177,58 @@ impl DesktopRuntime {
     fn set_media_expanded(&mut self, expanded: bool) {
         if self.media_expanded != expanded {
             self.media_expanded = expanded;
+            self.media_drag = None;
             self.place_media_indicator();
         }
+    }
+
+    /// The session the indicator shows.
+    fn shown_session(&self) -> Option<&MediaSession> {
+        let shown = self.media_shown.as_deref()?;
+        self.snapshot.sessions.iter().find(|s| s.app_id == shown)
+    }
+
+    /// Sends what a panel button asks for, if the app allows it now. The
+    /// panel changes when the app reports back.
+    fn media_button(&mut self, button: MediaButton) {
+        let Some(session) = self.shown_session() else {
+            return;
+        };
+        if let (Some(command), Some(worker)) = (session.command_for(button), &self.media) {
+            worker.send(&session.app_id, command);
+        }
+    }
+
+    /// Follows the seek slider; on release, asks the app to jump there and
+    /// shows the new position straight away (the worker republishes if the
+    /// app refuses).
+    fn media_seek(&mut self, fraction: f32, done: bool) {
+        let Some(session) = self.shown_session() else {
+            return;
+        };
+        let Some(target) = session.seek_target(f64::from(fraction)) else {
+            return;
+        };
+        if done {
+            let app_id = session.app_id.clone();
+            self.media_drag = None;
+            if let Some(worker) = &self.media {
+                worker.send(&app_id, MediaCommand::Seek(target));
+            }
+            let timeline = self
+                .snapshot
+                .sessions
+                .iter_mut()
+                .find(|s| s.app_id == app_id)
+                .and_then(|s| s.timeline.as_mut());
+            if let Some(timeline) = timeline {
+                timeline.position = target;
+                timeline.updated = SystemTime::now();
+            }
+        } else {
+            self.media_drag = Some(target);
+        }
+        self.place_media_indicator();
     }
 
     /// Applies edited settings: format, position and size, a redraw, and a
@@ -263,6 +323,7 @@ pub fn run(startup: Startup) -> Outcome {
         media_shown: None,
         media_progress: None,
         media_expanded: false,
+        media_drag: None,
     }));
     install_handler(&runtime);
     runtime.borrow_mut().tick(true);
@@ -298,6 +359,8 @@ fn install_handler(runtime: &Rc<RefCell<DesktopRuntime>>) {
             DesktopEvent::RepositionDone => runtime.clock.end_reposition(),
             DesktopEvent::MediaExpand => runtime.set_media_expanded(true),
             DesktopEvent::MediaCollapse => runtime.set_media_expanded(false),
+            DesktopEvent::MediaButton(button) => runtime.media_button(button),
+            DesktopEvent::MediaSeek { fraction, done } => runtime.media_seek(fraction, done),
         }
         true
     });
@@ -687,6 +750,13 @@ fn media_panel(
         progress,
         artwork: session.artwork.clone(),
         playing: session.state == PlaybackState::Playing,
+        buttons: [
+            MediaButton::Previous,
+            MediaButton::PlayPause,
+            MediaButton::Next,
+        ]
+        .map(|button| session.command_for(button).is_some()),
+        seekable: session.controls.seek,
         family: t.date_font.clone(),
         weight: t.date_weight,
         text_rgba: rgba(a.time_color, 1.0),

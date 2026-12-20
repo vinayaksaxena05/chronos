@@ -41,7 +41,7 @@ use ::windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUnin
 use ::windows::core::HSTRING;
 
 use chronos::media::{
-    Artwork, Controls, MediaSession, MediaSnapshot, PlaybackState, Timeline, app_name,
+    Artwork, Controls, MediaCommand, MediaSession, MediaSnapshot, PlaybackState, Timeline, app_name,
 };
 
 use super::media_art::{Decoder, MAX_BYTES};
@@ -62,6 +62,8 @@ enum Message {
     Changed,
     /// Sessions appeared or went away: subscriptions must be rebuilt.
     SessionsChanged,
+    /// Ask the session of this app id to do something.
+    Command(String, MediaCommand),
     Shutdown,
 }
 
@@ -123,6 +125,14 @@ impl MediaWorker {
         // the UI again rather than being missed.
         self.shared.wake_pending.store(false, Ordering::SeqCst);
         self.shared.latest.lock().ok()?.take()
+    }
+
+    /// Asks the session of `app_id` to do `command`. The result shows up as
+    /// a new snapshot.
+    pub fn send(&self, app_id: &str, command: MediaCommand) {
+        let _ = self
+            .messages
+            .send(Message::Command(app_id.to_owned(), command));
     }
 }
 
@@ -249,8 +259,18 @@ impl Worker {
         };
         self.publish(snapshot);
         loop {
+            let mut refused = false;
             let first = match self.inbox.recv() {
                 Ok(Message::Shutdown) | Err(_) => break,
+                // An accepted command raises the app's own events; a refused
+                // one doesn't, so read anyway and undo the UI's guess.
+                Ok(Message::Command(app_id, command)) => {
+                    if self.command(&connection.manager, &app_id, command) {
+                        continue;
+                    }
+                    refused = true;
+                    Message::Changed
+                }
                 Ok(message) => message,
             };
             subscriptions_stale |= matches!(first, Message::SessionsChanged);
@@ -262,6 +282,9 @@ impl Worker {
                     }
                     Ok(Message::SessionsChanged) => subscriptions_stale = true,
                     Ok(Message::Changed) => {}
+                    Ok(Message::Command(app_id, command)) => {
+                        refused |= !self.command(&connection.manager, &app_id, command);
+                    }
                     Err(RecvTimeoutError::Timeout) => break,
                 }
                 if started.elapsed() >= MAX_MERGE {
@@ -279,6 +302,10 @@ impl Worker {
                     after_reading: true,
                 };
             };
+            if refused {
+                // The UI moved ahead of the app; republish even if nothing changed.
+                self.published = None;
+            }
             self.publish(snapshot);
         }
         Ended::Shutdown
@@ -325,6 +352,7 @@ impl Worker {
                 toggle: c.IsPlayPauseToggleEnabled().unwrap_or(false),
                 previous: c.IsPreviousEnabled().unwrap_or(false),
                 next: c.IsNextEnabled().unwrap_or(false),
+                seek: c.IsPlaybackPositionEnabled().unwrap_or(false),
             })
             .unwrap_or_default();
         let rate = playback
@@ -378,6 +406,41 @@ impl Worker {
     }
 
     /// Hands `snapshot` to the UI, unless it's the same as the last one.
+    /// Sends `command` to the session of `app_id`; true if the app accepted.
+    fn command(&self, manager: &Manager, app_id: &str, command: MediaCommand) -> bool {
+        let session = manager.GetSessions().ok().and_then(|sessions| {
+            sessions
+                .into_iter()
+                .find(|s| s.SourceAppUserModelId().is_ok_and(|id| id == app_id))
+        });
+        let Some(session) = session else {
+            log::info!("{command:?} not sent: {app_id} has no session now");
+            return false;
+        };
+        let sent = match command {
+            MediaCommand::Previous => session.TrySkipPreviousAsync(),
+            MediaCommand::Next => session.TrySkipNextAsync(),
+            MediaCommand::Play => session.TryPlayAsync(),
+            MediaCommand::Pause => session.TryPauseAsync(),
+            MediaCommand::PlayPause => session.TryTogglePlayPauseAsync(),
+            // In 100-ns ticks, like the timeline's position.
+            MediaCommand::Seek(at) => session
+                .TryChangePlaybackPositionAsync(i64::try_from(at.as_nanos() / 100).unwrap_or(0)),
+        }
+        .and_then(|operation| operation.join());
+        match sent {
+            Ok(true) => true,
+            Ok(false) => {
+                log::info!("{app_id} refused {command:?}");
+                false
+            }
+            Err(error) => {
+                log::warn!("{command:?} to {app_id} failed: {}", error.message());
+                false
+            }
+        }
+    }
+
     fn publish(&mut self, snapshot: MediaSnapshot) {
         if self.published.as_ref() == Some(&snapshot) {
             return;

@@ -7,7 +7,7 @@
 //! │ ┌──────┐  Title (15, time colour)    │
 //! │ │  ♪   │  Artist (13, date colour)   │   artwork 64 × 64, radius 4
 //! │ └──────┘  App (12, date colour 60%)  │
-//! │ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  │   progress 3 thick
+//! │ ━━━━━━━━━━━━━━━━●━━━━━━━━━━━━━━━━━━  │   progress 3 thick, dot radius 6 if seekable
 //! │ 1:24                            3:58 │   times 12, tabular
 //! │          |◀     ▶     ▶|            │   controls: 32 / 40 / 32 targets
 //! └──────────────────────────────────────┘
@@ -19,7 +19,7 @@ use ::windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use ::windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
     D2D1_ROUNDED_RECT, ID2D1Bitmap1, ID2D1DeviceContext,
 };
 use ::windows::Win32::Graphics::DirectWrite::{
@@ -34,7 +34,7 @@ use ::windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use ::windows::core::{HSTRING, Result};
 use windows_numerics::{Matrix3x2, Vector2};
 
-use chronos::media::Artwork;
+use chronos::media::{Artwork, MediaButton};
 
 use super::media_window::MediaPanel;
 
@@ -56,6 +56,54 @@ const CONTROLS_Y: f32 = TIMES_Y + 24.0;
 const CONTROL: f32 = 32.0;
 const MAIN_CONTROL: f32 = 40.0;
 const CONTROL_GAP: f32 = 8.0;
+/// The seek slider's dot (radius).
+const DOT: f32 = 6.0;
+/// How far around the slider's bar a press still grabs it.
+const SLIDER_REACH: f32 = 8.0;
+
+/// What a point on the panel is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Hit {
+    Button(MediaButton),
+    Slider,
+}
+
+/// What the point (`x`, `y`), in DIPs at scale 1.0 from the panel's
+/// top-left, is over.
+pub(super) fn hit(x: f32, y: f32) -> Option<Hit> {
+    let along = (PAD - SLIDER_REACH..=SIZE.0 - PAD + SLIDER_REACH).contains(&x);
+    let across =
+        (PROGRESS_Y - SLIDER_REACH..=PROGRESS_Y + PROGRESS_THICKNESS + SLIDER_REACH).contains(&y);
+    if along && across {
+        return Some(Hit::Slider);
+    }
+    control_boxes()
+        .into_iter()
+        .find(|&(_, left, top, side)| {
+            (left..left + side).contains(&x) && (top..top + side).contains(&y)
+        })
+        .map(|(button, ..)| Hit::Button(button))
+}
+
+/// How far along the slider `x` (as in `hit`) is, 0–1.
+pub(super) fn slider_fraction(x: f32) -> f32 {
+    ((x - PAD) / (SIZE.0 - 2.0 * PAD)).clamp(0.0, 1.0)
+}
+
+/// Each control's square, (button, left, top, side) at scale 1.0: a centred
+/// row, the bigger play/pause in the middle.
+fn control_boxes() -> [(MediaButton, f32, f32, f32); 3] {
+    let row = CONTROL + CONTROL_GAP + MAIN_CONTROL + CONTROL_GAP + CONTROL;
+    let previous = (SIZE.0 - row) / 2.0;
+    let middle = previous + CONTROL + CONTROL_GAP;
+    let next = middle + MAIN_CONTROL + CONTROL_GAP;
+    let small_top = CONTROLS_Y + (MAIN_CONTROL - CONTROL) / 2.0;
+    [
+        (MediaButton::Previous, previous, small_top, CONTROL),
+        (MediaButton::PlayPause, middle, CONTROLS_Y, MAIN_CONTROL),
+        (MediaButton::Next, next, small_top, CONTROL),
+    ]
+}
 
 // Segoe Fluent Icons / Segoe MDL2 Assets code points. The controls use the
 // solid variants, which read better at 16–20 DIPs than the outlined ones.
@@ -194,6 +242,20 @@ pub(super) unsafe fn paint(
                 };
                 fill(filled, PROGRESS_THICKNESS * k / 2.0, faint(0.8))?;
             }
+            if panel.seekable {
+                let brush = context.CreateSolidColorBrush(&colour(panel.text_rgba), None)?;
+                context.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 {
+                            X: track.left + (track.right - track.left) * done,
+                            Y: (track.top + track.bottom) / 2.0,
+                        },
+                        radiusX: DOT * k,
+                        radiusY: DOT * k,
+                    },
+                    &brush,
+                );
+            }
             let times_width = (SIZE.0 - 2.0 * PAD) / 2.0;
             let elapsed = text.line(
                 &clock_time(position),
@@ -218,19 +280,22 @@ pub(super) unsafe fn paint(
             )?;
         }
 
-        // Controls, centred: previous, play/pause, next.
-        let row = CONTROL + CONTROL_GAP + MAIN_CONTROL + CONTROL_GAP + CONTROL;
-        let mut x = (SIZE.0 - row) / 2.0;
+        // Controls, centred: previous, play/pause, next; faint when the app
+        // doesn't allow them.
         let middle = if panel.playing { PAUSE } else { PLAY };
-        for (glyph, box_size, glyph_size) in [
-            (PREVIOUS, CONTROL, 16.0),
-            (middle, MAIN_CONTROL, 20.0),
-            (NEXT, CONTROL, 16.0),
-        ] {
-            let top = CONTROLS_Y + (MAIN_CONTROL - box_size) / 2.0;
-            let layout = text.glyph(icon_font, glyph, glyph_size, box_size)?;
-            draw(&layout, x * k, top * k, panel.text_rgba)?;
-            x += box_size + CONTROL_GAP;
+        for ((button, left, top, side), enabled) in control_boxes().into_iter().zip(panel.buttons) {
+            let (glyph, glyph_size) = match button {
+                MediaButton::Previous => (PREVIOUS, 16.0),
+                MediaButton::PlayPause => (middle, 20.0),
+                MediaButton::Next => (NEXT, 16.0),
+            };
+            let rgba = if enabled {
+                panel.text_rgba
+            } else {
+                dim(panel.text_rgba, 0.3)
+            };
+            let layout = text.glyph(icon_font, glyph, glyph_size, side)?;
+            draw(&layout, left * k, top * k, rgba)?;
         }
     }
     Ok(())
@@ -418,5 +483,25 @@ mod tests {
             1.0
         );
         assert_eq!(fraction(Duration::from_secs(5), Duration::ZERO), 0.0);
+    }
+
+    #[test]
+    fn clicks_land_on_what_is_drawn() {
+        for (button, left, top, side) in control_boxes() {
+            let centre = (left + side / 2.0, top + side / 2.0);
+            assert_eq!(hit(centre.0, centre.1), Some(Hit::Button(button)));
+        }
+        // Between two buttons, and the artwork: nothing.
+        let [(_, left, top, side), ..] = control_boxes();
+        assert_eq!(hit(left + side + CONTROL_GAP / 2.0, top + side / 2.0), None);
+        assert_eq!(hit(PAD + 8.0, PAD + 8.0), None);
+        // The slider grabs a little around its bar, end to end.
+        assert_eq!(hit(PAD - 4.0, PROGRESS_Y + 1.0), Some(Hit::Slider));
+        assert_eq!(hit(SIZE.0 - PAD + 4.0, PROGRESS_Y - 6.0), Some(Hit::Slider));
+        assert_eq!(hit(SIZE.0 / 2.0, PROGRESS_Y - SLIDER_REACH - 1.0), None);
+        assert_eq!(slider_fraction(PAD), 0.0);
+        assert_eq!(slider_fraction(SIZE.0 / 2.0), 0.5);
+        assert_eq!(slider_fraction(-50.0), 0.0);
+        assert_eq!(slider_fraction(SIZE.0 + 50.0), 1.0);
     }
 }

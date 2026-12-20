@@ -13,6 +13,7 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
+use chronos::media::MediaButton;
 use chronos::settings::{HorizontalAlign, VerticalAlign};
 
 #[cfg(windows)]
@@ -61,7 +62,7 @@ pub struct MenuState {
 }
 
 /// Something that happened to the desktop clock, delivered by its window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DesktopEvent {
     /// The scheduled clock tick is due.
     Tick,
@@ -79,6 +80,11 @@ pub enum DesktopEvent {
     MediaExpand,
     /// The pointer left the indicator and panel a moment ago: close it.
     MediaCollapse,
+    /// A media panel button was clicked.
+    MediaButton(MediaButton),
+    /// The seek slider is pressed or dragged to `fraction` (0–1) of the
+    /// track; `done` when the button is released there.
+    MediaSeek { fraction: f32, done: bool },
 }
 
 /// One line of desktop clock text.

@@ -30,6 +30,29 @@ pub struct Controls {
     pub toggle: bool,
     pub previous: bool,
     pub next: bool,
+    /// Jumping to a position.
+    pub seek: bool,
+}
+
+/// A button on the media panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaButton {
+    Previous,
+    PlayPause,
+    Next,
+}
+
+/// What to ask a session's app to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaCommand {
+    Previous,
+    Next,
+    Play,
+    Pause,
+    /// For apps that only accept a toggle.
+    PlayPause,
+    /// Jump to this position.
+    Seek(Duration),
 }
 
 /// Where playback was when the app last reported it.
@@ -114,9 +137,7 @@ impl MediaSession {
     /// doesn't move it back.
     pub fn progress_at(&self, now: SystemTime) -> Option<(Duration, Duration)> {
         let timeline = self.timeline?;
-        if timeline.end.is_zero() {
-            return None;
-        }
+        let end = self.length()?;
         let mut position = timeline.position;
         if self.state == PlaybackState::Playing {
             let rate = timeline
@@ -128,7 +149,49 @@ impl MediaSession {
                 Duration::try_from_secs_f64(elapsed.as_secs_f64() * rate).unwrap_or_default();
             position = position.saturating_add(moved);
         }
-        Some((position.min(timeline.end), timeline.end))
+        Some((position.min(end), end))
+    }
+
+    /// The track's length, when the app reports a believable one.
+    pub fn length(&self) -> Option<Duration> {
+        let end = self.timeline?.end;
+        // Edge reports 2^32 s for some videos it can't measure; no real track is that long.
+        (!end.is_zero() && end.as_secs() < u64::from(u32::MAX)).then_some(end)
+    }
+
+    /// What pressing `button` asks the app to do; `None` when it doesn't
+    /// allow that now. Play/pause sends the specific command when it can:
+    /// Spotify ignores the toggle (docs/media-integration.md §13).
+    pub fn command_for(&self, button: MediaButton) -> Option<MediaCommand> {
+        let c = self.controls;
+        let (allowed, command) = match button {
+            MediaButton::Previous => (c.previous, MediaCommand::Previous),
+            MediaButton::Next => (c.next, MediaCommand::Next),
+            MediaButton::PlayPause => {
+                let (specific, command) = if self.state == PlaybackState::Playing {
+                    (c.pause, MediaCommand::Pause)
+                } else {
+                    (c.play, MediaCommand::Play)
+                };
+                if !specific && c.toggle {
+                    return Some(MediaCommand::PlayPause);
+                }
+                (specific, command)
+            }
+        };
+        allowed.then_some(command)
+    }
+
+    /// The position at `fraction` (0–1) of the track, when the app allows
+    /// seeking and the length is known.
+    pub fn seek_target(&self, fraction: f64) -> Option<Duration> {
+        let end = self.length().filter(|_| self.controls.seek)?;
+        let fraction = if fraction.is_finite() {
+            fraction.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Some(end.mul_f64(fraction))
     }
 }
 
@@ -318,6 +381,59 @@ mod tests {
             t.end = Duration::ZERO;
         }
         assert_eq!(endless.progress_at(now), None);
+        // Edge's placeholder length counts as unknown too.
+        if let Some(t) = &mut endless.timeline {
+            t.end = Duration::from_secs(1 << 32);
+        }
+        assert_eq!(endless.progress_at(now), None);
+    }
+
+    #[test]
+    fn buttons_send_what_the_app_allows() {
+        use MediaButton::{Next, PlayPause, Previous};
+        let mut s = session("app", PlaybackState::Playing);
+        // Nothing allowed: nothing sent.
+        for button in [Previous, PlayPause, Next] {
+            assert_eq!(s.command_for(button), None);
+        }
+        s.controls = Controls {
+            play: true,
+            pause: true,
+            toggle: true,
+            previous: true,
+            next: true,
+            seek: false,
+        };
+        assert_eq!(s.command_for(Previous), Some(MediaCommand::Previous));
+        assert_eq!(s.command_for(Next), Some(MediaCommand::Next));
+        // The specific command wins over the toggle.
+        assert_eq!(s.command_for(PlayPause), Some(MediaCommand::Pause));
+        s.state = PlaybackState::Paused;
+        assert_eq!(s.command_for(PlayPause), Some(MediaCommand::Play));
+        // Only the toggle allowed (Edge while playing has pause; some apps
+        // only toggle).
+        s.controls.play = false;
+        assert_eq!(s.command_for(PlayPause), Some(MediaCommand::PlayPause));
+        s.controls.toggle = false;
+        assert_eq!(s.command_for(PlayPause), None);
+    }
+
+    #[test]
+    fn seeking_needs_permission_and_a_length() {
+        let now = SystemTime::now();
+        let mut s = timed(PlaybackState::Playing, None, now);
+        assert_eq!(s.seek_target(0.5), None);
+        s.controls.seek = true;
+        assert_eq!(s.seek_target(0.5), Some(Duration::from_secs(100)));
+        // Outside the track: clamped to its ends.
+        assert_eq!(s.seek_target(-1.0), Some(Duration::ZERO));
+        assert_eq!(s.seek_target(2.0), Some(Duration::from_secs(200)));
+        assert_eq!(s.seek_target(f64::NAN), Some(Duration::ZERO));
+        // Unknown or placeholder length: no seeking.
+        if let Some(t) = &mut s.timeline {
+            t.end = Duration::from_secs(1 << 32);
+        }
+        assert_eq!(s.seek_target(0.5), None);
     }
 
     #[test]
