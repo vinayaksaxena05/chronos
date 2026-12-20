@@ -3,12 +3,14 @@
 
 mod desktop_host;
 mod desktop_window;
+mod media_window;
 mod startup;
 mod transparency;
 mod tray;
 mod window;
 
 pub use desktop_window::{DesktopClock, Monitor, PixelRect, monitors};
+pub use media_window::MediaIndicator;
 pub use startup::{set_launch_at_startup, startup_state};
 pub use tray::Shell;
 pub use window::{guard_hidden_window_against_close, window_is_reachable};

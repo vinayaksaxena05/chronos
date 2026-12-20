@@ -20,8 +20,8 @@ mod windows;
 
 #[cfg(windows)]
 pub use self::windows::{
-    DesktopClock, Monitor, PixelRect, Shell, guard_hidden_window_against_close, init_dpi_awareness,
-    monitors, set_launch_at_startup, startup_state, window_is_reachable,
+    DesktopClock, MediaIndicator, Monitor, PixelRect, Shell, guard_hidden_window_against_close,
+    init_dpi_awareness, monitors, set_launch_at_startup, startup_state, window_is_reachable,
 };
 
 /// A request from the tray icon, its menu, the global hotkey or Windows.

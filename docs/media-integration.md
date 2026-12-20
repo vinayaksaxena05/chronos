@@ -1,0 +1,328 @@
+# Chronos Media: Phase 0 architecture report
+
+Status: **proposal for review**. No source file has changed. This report consolidates
+four parallel Phase 0 investigations (Windows integration, media backend, UI and
+interaction, performance and reliability), each checked against the code, and a
+Ponytail review of the result (§9).
+
+Labels: **[measured]** observed on this machine (Windows 11 build 26300), **[doc]**
+Microsoft documentation or this repo's docs, **[inferred]** reasoning still to be
+verified in the phase noted.
+
+## 1. Summary
+
+| Question | Answer |
+|---|---|
+| Can the existing clock window receive hover and clicks? | **No**, and it never can. It is disabled, the icon view (`SHELLDLL_DefView`) lies above it, and Windows doesn't pass hit-testing between windows of different processes |
+| So where does the interactive part go? | A **second child window of the same desktop host**, placed *above* the icon view and cut to shape with a window region. The clock window is not modified |
+| Is GSMTC usable from this app? | **Yes.** A read-only probe with `windows` 0.62.2 enumerated sessions, metadata, controls, the timeline and artwork, with events. No async runtime needed |
+| How is it drawn and animated? | The same Direct2D/DirectWrite/DirectComposition stack as the clock. The panel is drawn once, and DirectComposition animates its reveal, so there is no per-frame redraw |
+| New dependencies? | **None.** Five more feature flags of the existing `windows` crate |
+| The spec's egui design? | Doesn't apply to the desktop clock, which isn't drawn with egui. The module layout changes accordingly (§7) |
+
+## 2. The existing architecture (what Chronos Media must fit into)
+
+- **Desktop mode** (default) is a plain Win32 message loop (`src/desktop.rs`, 743 lines):
+  - blocking `GetMessageW`;
+  - one-shot timers (a tick every 1 s, or every 1 min without seconds);
+  - a hidden tray window that queues commands and wakes the loop (`tray.rs`);
+  - an `Rc<RefCell<DesktopRuntime>>` holding all state.
+- **The desktop clock** is a `WS_CHILD | WS_DISABLED` window of the desktop host:
+  - Windows 11 24H2+: a child of `Progman`, kept directly *below* `SHELLDLL_DefView` by an `EVENT_OBJECT_REORDER` hook;
+  - classic layout: a child of the wallpaper `WorkerW`;
+  - drawn with D2D/DirectWrite into a DirectComposition surface on a D3D11 WARP device (`desktop_host.rs`, `desktop_window.rs`, `transparency.rs`).
+- **Measured in Revision 2:** on 24H2 only DirectComposition content in a child of `Progman` renders. GDI and layered child windows are invisible.
+- **Recovery:**
+  - Explorer restart: `TaskbarCreated`, then `reattach`, which rebuilds the whole `DesktopClock`;
+  - sleep/resume and time changes: `TimeChanged`, then a redraw.
+- **Settings** is an eframe/egui app run on demand. **Window mode** (the fallback) is an eframe app. Settings persist to TOML through `src/settings/` (typed model, defaults, validation, debounced saves), and every new value has a default.
+- **Release profile:** `panic = "abort"`, so a panic anywhere ends the whole process.
+- **Baseline:**
+  - desktop mode idles at about 10.7 MB private memory and 0.07% of one core with seconds shown;
+  - 0.000% over 2 minutes without seconds [measured, Phase 6].
+- **Toolchain:**
+  - Rust 1.100.1, edition 2024;
+  - `windows` 0.62, eframe 0.38;
+  - 7,540 lines of Rust.
+
+## 3. Input: how the indicator and panel get hover and clicks
+
+### Options considered
+
+| Option | Verdict | Why |
+|---|---|---|
+| Use the clock window | Impossible | `WindowFromPoint` skips disabled windows [doc]. DefView is above it at every point [measured, Revision 2]. `HTTRANSPARENT` works only within one thread [doc] |
+| Poll the cursor (`GetCursorPos` every 100 ms) | Rejected | Continuous polling (against the spec), and it can't receive clicks: a click would still go to the desktop, deselecting icons or opening one underneath |
+| Global cursor events or a `WH_MOUSE_LL` hook | Rejected | Wakes Chronos on every mouse move system-wide, including in games. A low-level hook sits in the input path and is removed silently on timeout [doc]. Only a hook can swallow the click, and it is fragile. Anti-cheat behaviour unknown |
+| Top-level window kept just above the desktop (Rainmeter "On Desktop") | Rejected | Needs Show-Desktop detection, polling and `TOPMOST` juggling. Rainmeter needed a 24H2 fix for Win+D. It belongs to one virtual desktop. It is the separate desktop-level window the spec rules out |
+| **Second DirectComposition child of the same host, above DefView, shaped with `SetWindowRgn`** | **Recommended** | Gets hover and clicks natively (`TrackMouseEvent`). Inherits everything the clock already has: behind every app, survives Win+D, on every virtual desktop, no `TOPMOST` |
+
+### How the recommended design works
+
+- **One window:** a `WS_CHILD` window, `WS_EX_NOACTIVATE`, sized to hold the indicator plus the panel.
+- **Region:** collapsed, it covers only the indicator; expanded, the indicator plus the panel. Clicks outside the region fall through to the icon view [inferred: long-standing shaped-window behaviour; to confirm in Phase 1].
+- **Hover:** `TrackMouseEvent(TME_HOVER | TME_LEAVE)`. `WM_MOUSEHOVER` expands. `WM_MOUSELEAVE` starts a collapse delay (default 400 ms), cancelled if the pointer returns.
+- **Focus:** `WM_MOUSEACTIVATE` returns `MA_NOACTIVATE`, so clicking a control never takes focus from the app in front.
+- **Stacking:** the existing reorder hook also keeps this window directly above DefView.
+- **Recovery:** it is rebuilt with the clock on `reattach`.
+- **Classic layout:** a child of the *icon* `WorkerW`, above its DefView [inferred; untested, no Windows 10 machine].
+
+### Trade-offs to accept
+
+1. **Click blocking:** the indicator's area (about 24 px), and the panel's area while it's open, no longer pass clicks to the desktop. Clicking there doesn't select an icon underneath, and dropping a dragged icon there shows "no drop".
+2. **Input coupling:** a parent and child in different processes share input state (Raymond Chen, see sources). If Chronos's UI thread ever blocks, desktop input could stall. **Rule:** no media, COM or WinRT call on the UI thread, ever.
+3. **No keyboard access:** the panel can't be reached by keyboard. Media keys and the app itself remain the keyboard route.
+
+### Unknowns, settled first in Phase 1 with an on-screen probe
+
+The probe runs while you're present and not gaming. It checks:
+- that a DirectComposition child above DefView renders on 24H2;
+- that hit-testing follows the region;
+- that `WM_MOUSELEAVE` fires at the region's edge;
+- that the app in front keeps focus;
+- that it survives Win+D, Aero Peek, virtual desktops, a wallpaper change and an Explorer restart;
+- whether a 5-second stall in the click handler freezes desktop input.
+
+If the probe fails, we stop and come back to you before writing any feature code.
+
+### Probe results (Phase 1, 2026-12-20, Windows 11 build 26300)
+
+`examples/media_probe.rs`, run with the user at the PC: a DirectComposition child of
+`Progman` placed above `SHELLDLL_DefView`, with a window region (red indicator; blue
+panel added on hover). **Result: go.**
+
+| Check | Result | Evidence |
+|---|---|---|
+| Renders above the icons on 24H2 | ✅ | Seen on screen; the log shows "ABOVE the icon view" for the whole run |
+| Hover | ✅ | `WM_MOUSEHOVER` about 150 ms after entering; the region grew to the panel |
+| Leave and delayed collapse | ✅ | `WM_MOUSELEAVE` at the edge, collapsed 400 ms later; moving from indicator into panel didn't fire a leave |
+| Clicks reach the window | ✅ | Left button down/up logged on the indicator, panel and yellow square |
+| Clicks outside the region go to the desktop | ✅ | Seen: the desktop menu and drag-selection worked below the collapsed indicator; no click was logged there |
+| The app in front keeps focus | ✅ | Every click answered `MA_NOACTIVATE`; the foreground window never became the probe |
+| 5-second stall in the click handler | ✅ | The desktop stayed responsive during the stall (user report) |
+| Virtual desktops (Task View), Win+D | ✅ | Still above the icons and still a child of `Progman` throughout |
+| Explorer restart | Not run | The probe can't re-attach; the feature reuses the clock's tested `reattach` |
+| Classic layout (Windows 10) | Not run | No Windows 10 machine |
+
+Not needed: whether the region clips DirectComposition content. The design draws the
+panel only while it's open, revealed by a DirectComposition clip (§5).
+
+## 4. Media backend (GSMTC)
+
+### Probe results
+
+**Probe:** `scratchpad\phase0\gsmtc_probe`, read-only; no playback commands were ever sent.
+
+- **Works without an async runtime** on `windows` 0.62.2:
+  - `GlobalSystemMediaTransportControlsSessionManager::RequestAsync()` took 27–32 ms;
+  - reading properties takes 0–1 ms;
+  - while subscribed, the process used 2.0 MB private memory and 8 threads [measured].
+- **Events** arrive on pool threads, in the multithreaded (MTA) COM apartment. The objects are agile [measured]. A track change fires about 10 events within 30 ms, so bursts must be merged [measured].
+- **The timeline** was pushed only on state changes: play, pause, track change [measured with a test source; real players to be checked in Phase 3]. While playing, the position must be **extrapolated**: `position + (now − last_updated) × rate`, clamped to the track length.
+- **Artwork:** `Thumbnail()` → stream → bytes → WIC decode and scale to display size → premultiplied BGRA pixels. A 256 px PNG decoded to 96 px in about 8 ms the first time [measured]. An empty thumbnail comes back as an error with `HRESULT(0)`; treat it as "no artwork".
+- **App identity** comes from `SourceAppUserModelId`. `shell:AppsFolder\<id>` resolved Chrome, Edge, Spotify (Store) and Media Player to a display name and a 32 px icon [measured]. Win32 IDs such as `Spotify.exe` or `vlc.exe` fall back to the exe name and a generic glyph.
+- **Stale sessions:** a session object keeps answering with cached data after its app exits. Rebuild all sessions on every `SessionsChanged` [measured].
+- **Availability:** Windows 10 1809 (build 17763) and later [doc]. Chronos supports 1703+, so any `RequestAsync` error means "media unavailable", the indicator is hidden, and the clock is untouched.
+
+**`windows` features to add:** `Media_Control`, `Foundation`, `Storage_Streams`, `Win32_System_Com`, `Win32_Graphics_Imaging`.
+
+### Worker design
+
+- **One thread, one owner:** a dedicated thread (`CoInitializeEx` in the multithreaded apartment) owns every WinRT object.
+- **Event handlers** only send an event into the worker's own channel.
+- **Merging:** the worker merges bursts with a short wait (about 50–100 ms), re-reads only what changed, and publishes a **snapshot**: plain Rust data, with artwork as decoded pixels. The UI never touches WinRT.
+- **Handing results to the UI:** the latest snapshot goes in a single `Mutex<Option<Snapshot>>` slot, and an `AtomicBool` makes sure at most one wake message is pending. The wake is a `PostMessageW` to the tray window, the same pattern as `Shell`'s command queue. Memory is bounded by construction.
+- **Commands** (play/pause, previous, next, select session): `sync_channel(8)` with `try_send`, dropped when full. Each control is enabled only when the session's `PlaybackInfo.Controls` says the command is supported. A failed command refreshes the snapshot and never pretends playback changed.
+- **Shutdown:** a `Shutdown` message. The worker removes every event token and exits. The UI waits at most about 500 ms, then lets it go.
+- **Failures:** media failures (unavailable, disconnected, a player crashing) disable media and retry with backoff (1–60 s, like `reattach`). They never reach the clock.
+
+### Session choice
+
+1. The session the user picked, while it exists.
+2. Otherwise a playing session (the first one in Windows' list, if several are playing).
+3. Otherwise the current session Windows reports.
+4. Otherwise the first session in Windows' list. (GSMTC has no "last active" time, so "most recent" isn't tracked.)
+
+Sessions are keyed by list position plus app ID, because several sessions can share one ID (several browser windows) [inferred].
+
+## 5. Rendering and animation
+
+- **Separate window and target:** the media window gets its own DirectComposition target, with two visuals: the **indicator** and the **panel**, each on its own small surface. Each surface is drawn only when its content changes.
+- **Animation:** expand and collapse use `IDCompositionAnimation` on the panel's clip (growing downward), a small offset (−8 to 0 DIP) and opacity. DWM runs them, so Chronos draws nothing per frame.
+  - Expand: 220 ms, ease-out cubic. Collapse: 160 ms.
+  - Instant when Windows' "Animation effects" setting is off.
+  - **Why:** per-frame redraws on WARP were estimated at about 100× the CPU.
+- **Icons:** the play, pause, previous, next and music glyphs come from the **Segoe Fluent Icons** font (Windows 11), falling back to **Segoe MDL2 Assets** (Windows 10). Both are installed by Windows, so no image assets are shipped. The glyphs were checked on this machine.
+- **Long text** is trimmed with an ellipsis (DirectWrite trimming, no wrapping, a real maximum width).
+- **Missing data:**
+  - no title: the app's name;
+  - no artist: the line is dropped;
+  - no artwork: a muted music-note tile;
+  - unknown duration: no progress bar.
+- **Progress bar:** the position is extrapolated locally. It is redrawn on the **existing clock tick**, only while the panel is open and playing. No new timer.
+- **Device sharing:** whether the media window shares the clock's D3D/D2D devices or creates its own (more memory, simpler code) is decided by measurement in Phase 1.
+
+### Design defaults (for review; Unslop audit after Phase 2)
+
+All sizes are in DIPs and scale with the clock's date size × scale (18 DIP by default).
+
+- **Collapsed:** a 16 DIP glyph on the date line, 8 DIP from the date, with a 32×32 hover zone.
+  - The clock never shifts when the indicator appears or disappears.
+  - **Hidden when there is no session.**
+  - At 50% opacity while paused.
+- **Panel:**
+  - width: the clock block's width, clamped to 304–400;
+  - padding 16, corner radius 12, gap 8;
+  - background: the existing `background_color` at 80%, with a hairline border in the time colour at 8%; no shadow, no gradient.
+- **Content:**
+  - artwork 64×64 with radius 4;
+  - title 15 in the time colour, artist 13 in the date colour, app name 12 at reduced opacity;
+  - progress bar 3 DIP thick, with tabular times;
+  - controls with 32/40/32 DIP hit areas (above the 24 DIP WCAG 2.2 minimum).
+- **Placement:** opens downward. When the clock is docked at the bottom, or there's no room below, it opens upward. It is clamped to the monitor's work area and DPI-aware.
+
+## 6. Performance budgets (to measure in Phase 9; the method is the Phase 6 `typeperf` run)
+
+| Configuration | Budget compared with the current baseline |
+|---|---|
+| Enabled, no media session | ≤ +4 MB private, CPU within 0.02 points, ≤ +4 threads, handles flat |
+| Active session, collapsed | ≤ +6 MB private, ≤ 0.15% of a core |
+| Panel open, playing | ≤ +8 MB private, at most 1 redraw/s, ≤ 0.3% of a core |
+| Each expand animation | ≤ 5 ms of Chronos CPU |
+| 30 minutes with track skips and 20 open/close cycles | no growth in private memory or handles |
+
+All configurations are measured back to back in one session, because the PC's power state skews the numbers.
+
+### Rules for implementers
+
+1. No WinRT or COM media calls on the UI thread.
+2. Callbacks only flag changes; the worker merges them; at most one pending wake.
+3. No timers and no redraws while collapsed.
+4. Animate with DirectComposition only.
+5. Keep one artwork, decoded at display size. Cap the input at about 4 MB before allocating.
+6. App icons are resolved lazily on the worker and cached (at most 8).
+7. No `unwrap`, `expect`, indexing or panicking `Duration` conversions in media code (enforced with clippy lints on the module), because a panic aborts Chronos.
+8. Media state lives in `DesktopRuntime`, outside `DesktopClock`, so it survives `reattach`.
+9. No low-level mouse hook, no polling, no network.
+
+## 7. Files (a smaller layout than the spec's 12 modules)
+
+| File | Contents |
+|---|---|
+| `src/media/mod.rs` (new, in the library) | The normalized model (`MediaSnapshot`, `PlaybackState`, `Controls`), session choice, timeline extrapolation, text fallbacks. Pure and unit-tested |
+| `src/platform/windows/media_worker.rs` (new) | The GSMTC worker: subscriptions, merging, artwork decode (WIC), app identity, commands |
+| `src/platform/windows/media_window.rs` (new) | The interactive child window: region, hover/leave, hit-testing the controls, DirectComposition visuals and animations, drawing |
+| `src/desktop.rs` | Start and stop the worker, receive snapshots, place the media window, include it in `reattach` |
+| `src/platform/windows/desktop_window.rs`, `desktop_host.rs` | Extend the reorder hook and host discovery to cover the media window (also above DefView on the classic layout) |
+| `src/settings/model.rs`, `defaults.rs`, `validation.rs`, `manager.rs` (known-keys list) | The `[media]` settings |
+| `src/ui/` | A Media section in Settings |
+| `Cargo.toml` | Five `windows` feature flags |
+
+The spec's `src/renderer/media_*.rs` (egui) and its eight `src/media/*` modules are folded into these three new files. `src/renderer/` is the egui renderer for window mode, which the desktop clock doesn't use.
+
+## 8. Settings: one new setting instead of about thirty
+
+```toml
+[media]
+enabled = true          # nothing shows without a media session; false removes the feature
+```
+
+Everything else is inherited from the existing appearance settings: date font and weight, time and date colours and opacities, scale, and dock position (which decides up or down). The panel background uses the existing `background_color` and `window_opacity` (Settings → Appearance re-enables those two controls when media is on; today they're greyed out in desktop mode).
+
+**Scope:** v1.0.0 is **desktop mode only**. Window mode (the eframe fallback) shows no media.
+
+Later, if there's demand: an app allow/block list, artwork on/off, which side the indicator is on, animation durations, and panel-specific colours and fonts.
+
+## 9. Ponytail review of this architecture
+
+Run with `/ponytail-review` on this proposal. Applied:
+
+1. **One setting, not three.** `expand_on_hover` had no defined behaviour when off (the panel could never open), and `panel_opacity` duplicated `appearance.window_opacity`. Removed both.
+2. **Desktop mode only** stated explicitly, so no second (egui) implementation gets started.
+3. **No "most recent session"** fallback: GSMTC has no last-active time, and tracking one is bookkeeping for a rare case.
+4. **No tray menu switch** for privacy: the Settings switch already does it.
+5. **App icon lookup is measured in Phase 5** against the budget (the shell namespace may cost 3–10 MB); if it's over, the indicator uses the music glyph and the panel shows the app name.
+
+Kept after review, with reasons:
+
+- The worker thread, because WinRT objects must stay off the UI thread (input coupling, §3).
+- The snapshot slot plus wake flag, because it is strictly bounded where a plain channel isn't.
+- The five feature flags, each used.
+- Three new files instead of the spec's twelve, and no new dependencies.
+
+## 10. Risks
+
+| Risk | Mitigation |
+|---|---|
+| The interactive child doesn't render above DefView on 24H2, or hit-testing ignores the region | The Phase 1 probe, before any feature code. Fallback is to come back to you |
+| The UI thread blocking freezes desktop input (shared input state) | Rule 1; the worker owns everything slow |
+| The classic layout (Windows 10) is untested | Built to the documented structure; tested when a Windows 10 machine is available |
+| Windows 10 1703–1809 has no GSMTC | Feature hidden; the clock is unaffected |
+| Track titles visible on the desktop during screen sharing | Settings → Media → off (removes the feature at once) |
+| VLC 3.x and some players don't publish sessions | Documented as a known limitation |
+| Explorer reorders its children | The existing reorder hook, extended |
+
+## Sources
+
+- WindowFromPoint: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-windowfrompoint
+- WM_NCHITTEST: https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-nchittest
+- SetWindowRgn: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowrgn
+- Cross-process parent/child windows (Raymond Chen): https://devblogs.microsoft.com/oldnewthing/20130412-00/?p=4683
+- AttachThreadInput (Raymond Chen): https://devblogs.microsoft.com/oldnewthing/20130619-00/?p=4043
+- Rainmeter desktop handling: https://github.com/rainmeter/rainmeter/blob/master/Library/System.cpp
+- Lively Wallpaper raw input: https://github.com/rocksdanister/lively
+- GSMTC: https://learn.microsoft.com/en-us/uwp/api/windows.media.control
+- Segoe Fluent Icons: https://learn.microsoft.com/en-us/windows/apps/design/style/segoe-fluent-icons-font
+
+## 11. Phase 1 results: the media indicator
+
+**Built:**
+
+- **`src/platform/windows/media_window.rs` (new):** the indicator's window, a child of
+  the window holding the icon view, kept on top of its siblings, so above the icons.
+  It answers `WM_MOUSEACTIVATE` with `MA_NOACTIVATE` and shows an arrow cursor.
+- **`transparency.rs`:**
+  - The `Compositor` gets a second composition target and surface for the indicator,
+    using the **same** D3D/D2D/DirectComposition devices as the clock, so no second
+    WARP device.
+  - The indicator is a music-note glyph (`U+EC4F`) from Segoe Fluent Icons, or Segoe
+    MDL2 Assets where Fluent isn't installed (Windows 10).
+  - Drawing is shared through one routine that always closes the surface and context
+    draws, even on error.
+  - It records where the last text line (the date, or the time without a date) was
+    drawn.
+- **`desktop_window.rs`:** `set_media_indicator(Option<MediaIndicator>)` creates, moves,
+  restyles or removes the window, and does nothing when nothing changed.
+  `text_line()` gives the date line's screen position. The indicator is removed with
+  the clock, so `reattach` rebuilds both.
+- **`desktop_host.rs`:** the host also records the icon view's own parent (`icons`),
+  where interactive windows go: Progman on 24H2+, the icon `WorkerW` on the classic
+  layout.
+- **`desktop.rs`:** `place_media_indicator` runs after every clock draw and during a
+  drag. The placement rule `media_indicator()` is pure and unit-tested:
+  - right of the date line, vertically centred on it;
+  - flipped to the left when there's no room on the right;
+  - clamped into the monitor's work area;
+  - sized from the date size × scale: a 32 DIP square with a 16 DIP glyph and an
+    8 DIP gap at the default 18 pt;
+  - drawn in the date's colour and opacity.
+- **Placeholder:** with no media backend yet, the indicator shows only when the
+  `CHRONOS_MEDIA_MOCK` environment variable is set (marked `shortcut:`; replaced by
+  the worker in Phase 4).
+
+**Verified on Windows 11 build 26300** (debug build, test config, clock docked in the
+centre, 175% scaling):
+
+| Check | Result |
+|---|---|
+| The window exists above the icon view | ✅ The probe dump lists `ChronosMediaIndicator` first among Progman's children, above `SHELLDLL_DefView`; 57×57 px, right of the date |
+| Visible and transparent | ✅ Captured on screen: a small music note right of the date, in the date's grey, with no box around it |
+| Unit tests | ✅ 123 pass (+2 for placement); clippy clean |
+| Your own Chronos | ✅ Untouched; the test ran as a second instance with its own config |
+
+**Not checked yet:**
+
+- hovering and clicking the indicator itself (the probe already proved the same window
+  type works; Phase 2 adds behaviour);
+- the classic (Windows 10) layout;
+- memory cost (Phase 9).

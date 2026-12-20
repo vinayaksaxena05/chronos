@@ -42,6 +42,7 @@ use ::windows::core::{BOOL, w};
 
 use super::super::{DesktopEvent, DesktopScene, PlatformError};
 use super::desktop_host::DesktopHost;
+use super::media_window::{self, MediaIndicator};
 use super::transparency::Compositor;
 
 const TICK_TIMER: usize = 1;
@@ -134,6 +135,11 @@ pub struct DesktopClock {
     /// Tells us when Explorer reorders the host's children (24H2+ layout
     /// only), so the clock can go back below the icon view.
     reorder_hook: Option<HWINEVENTHOOK>,
+    /// The media indicator's window and what it shows, while shown.
+    indicator: Option<(HWND, MediaIndicator)>,
+    /// Set if the indicator couldn't be created, so it isn't retried (and
+    /// logged) every second.
+    indicator_failed: bool,
 }
 
 impl DesktopClock {
@@ -207,6 +213,8 @@ impl DesktopClock {
                 reorder_hook: host
                     .below
                     .and_then(|below| watch_stacking(host.parent, hwnd, below)),
+                indicator: None,
+                indicator_failed: false,
             })
         }
     }
@@ -340,6 +348,76 @@ impl DesktopClock {
             })
     }
 
+    /// Where the last line of text (the date, or the time without a date) was
+    /// drawn, in screen pixels; `None` before the first draw.
+    pub fn text_line(&self) -> Option<PixelRect> {
+        self.compositor.last_line().map(|line| PixelRect {
+            x: self.bounds.x + line.x,
+            y: self.bounds.y + line.y,
+            ..line
+        })
+    }
+
+    /// Shows, moves, restyles or (with `None`) removes the media indicator.
+    /// Does nothing when `wanted` is what's already shown.
+    pub fn set_media_indicator(&mut self, wanted: Option<MediaIndicator>) {
+        let current = self.indicator.map(|(_, shown)| shown);
+        if wanted == current {
+            return;
+        }
+        let Some(indicator) = wanted else {
+            self.remove_indicator();
+            return;
+        };
+        let hwnd = match self.indicator {
+            Some((hwnd, _)) => hwnd,
+            None if self.indicator_failed => return,
+            None => match media_window::create(self.host.icons) {
+                Ok(hwnd) => {
+                    if let Err(error) = self.compositor.attach_indicator(hwnd) {
+                        log::warn!("the media indicator can't be drawn: {}", error.message());
+                        // SAFETY: our own, just-created window.
+                        let _ = unsafe { DestroyWindow(hwnd) };
+                        self.indicator_failed = true;
+                        return;
+                    }
+                    hwnd
+                }
+                Err(error) => {
+                    log::warn!("couldn't create the media indicator: {}", error.message());
+                    self.indicator_failed = true;
+                    return;
+                }
+            },
+        };
+        media_window::place(hwnd, indicator.bounds, self.host.icons_origin());
+        // Moving needs no redraw; a new size or style does.
+        let restyle = current.is_none_or(|shown| {
+            shown.bounds.width != indicator.bounds.width
+                || shown.glyph_size != indicator.glyph_size
+                || shown.rgba != indicator.rgba
+        });
+        if restyle
+            && let Err(error) = self.compositor.draw_indicator(
+                indicator.bounds.width as u32,
+                self.dpi(),
+                indicator.glyph_size,
+                indicator.rgba,
+            )
+        {
+            log::warn!("drawing the media indicator failed: {}", error.message());
+        }
+        self.indicator = Some((hwnd, indicator));
+    }
+
+    fn remove_indicator(&mut self) {
+        if let Some((hwnd, _)) = self.indicator.take() {
+            self.compositor.detach_indicator();
+            // SAFETY: our own window.
+            let _ = unsafe { DestroyWindow(hwnd) };
+        }
+    }
+
     /// Delivers `DesktopEvent::Tick` after `delay`, replacing any pending tick.
     pub fn schedule_tick(&self, delay: Duration) {
         self.set_timer(TICK_TIMER, delay);
@@ -378,6 +456,7 @@ impl Drop for DesktopClock {
             }
         }
         self.end_reposition();
+        self.remove_indicator();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TICK_TIMER);
             let _ = KillTimer(Some(self.hwnd), SAVE_TIMER);

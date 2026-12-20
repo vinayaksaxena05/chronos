@@ -58,6 +58,11 @@ pub struct DesktopHost {
     /// The sibling the clock is placed directly below in the parent's child
     /// Z-order (the icon view), if the layout needs it.
     pub below: Option<HWND>,
+    /// The window holding the icon view. Interactive windows (the media
+    /// indicator) go here, *above* the icon view, so they receive input:
+    /// Progman on 24H2+ (the same as `parent`), the icon `WorkerW` on the
+    /// classic layout.
+    pub icons: HWND,
     pub layout: DesktopLayout,
 }
 
@@ -106,6 +111,7 @@ impl DesktopHost {
                 Self {
                     parent: progman,
                     below: Some(icon_view),
+                    icons: owner,
                     layout: DesktopLayout::ProgmanChildren,
                 }
             } else {
@@ -116,6 +122,7 @@ impl DesktopHost {
                 Self {
                     parent: wallpaper,
                     below: None,
+                    icons: owner,
                     layout: DesktopLayout::Classic,
                 }
             };
@@ -139,11 +146,20 @@ impl DesktopHost {
     /// The parent's top-left corner in screen pixels. The host spans the
     /// virtual screen, which may start left of or above the primary monitor.
     pub fn origin(&self) -> (i32, i32) {
-        let mut rect = RECT::default();
-        // SAFETY: `rect` is a local out-parameter.
-        let _ = unsafe { GetWindowRect(self.parent, &mut rect) };
-        (rect.left, rect.top)
+        origin_of(self.parent)
     }
+
+    /// Like `origin`, for `icons`.
+    pub fn icons_origin(&self) -> (i32, i32) {
+        origin_of(self.icons)
+    }
+}
+
+fn origin_of(window: HWND) -> (i32, i32) {
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a local out-parameter.
+    let _ = unsafe { GetWindowRect(window, &mut rect) };
+    (rect.left, rect.top)
 }
 
 /// The window containing `SHELLDLL_DefView`, and the icon view itself.

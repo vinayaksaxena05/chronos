@@ -21,8 +21,8 @@ use eframe::egui;
 
 use crate::app::Startup;
 use crate::platform::{
-    self, DesktopClock, DesktopEvent, DesktopScene, MenuState, Monitor, PixelRect, Shell,
-    ShellCommand, StartupState, TextStyle,
+    self, DesktopClock, DesktopEvent, DesktopScene, MediaIndicator, MenuState, Monitor, PixelRect,
+    Shell, ShellCommand, StartupState, TextStyle,
 };
 use crate::renderer::font_manager::FontManager;
 use crate::ui::behaviour_panel::BehaviourInfo;
@@ -65,6 +65,10 @@ struct DesktopRuntime {
     reattach_due: bool,
     /// Wait before the next re-attach attempt; doubles up to `MAX_RETRY`.
     retry_delay: Duration,
+    /// Show the media indicator as if something were playing.
+    // shortcut: placeholder for Chronos Media Phase 1 (`CHRONOS_MEDIA_MOCK`); the
+    // media worker replaces it in Phase 4.
+    media_mock: bool,
 }
 
 impl DesktopRuntime {
@@ -97,6 +101,28 @@ impl DesktopRuntime {
         if let Err(error) = self.clock.draw(&scene(&self.settings, &self.data)) {
             log::error!("{error}");
         }
+        self.place_media_indicator();
+    }
+
+    /// Shows the media indicator beside the last line of text, or hides it.
+    /// Cheap when nothing changed: the window only moves or redraws on change.
+    fn place_media_indicator(&mut self) {
+        let wanted = self
+            .media_mock
+            .then(|| self.clock.text_line())
+            .flatten()
+            .and_then(|line| {
+                let monitors = platform::monitors();
+                let centre = (line.x + line.width / 2, line.y + line.height / 2);
+                let work = monitor_at(&monitors, centre)?.work;
+                Some(media_indicator(
+                    &self.settings,
+                    line,
+                    self.clock.dpi(),
+                    work,
+                ))
+            });
+        self.clock.set_media_indicator(wanted);
     }
 
     /// Applies edited settings: format, position and size, a redraw, and a
@@ -124,6 +150,7 @@ impl DesktopRuntime {
             ..self.clock.bounds()
         };
         self.clock.set_bounds(bounds);
+        self.place_media_indicator();
     }
 
     /// The handle was let go: dock (or remember the custom spot) on the
@@ -185,6 +212,7 @@ pub fn run(startup: Startup) -> Outcome {
         lost: None,
         reattach_due: false,
         retry_delay: FIRST_RETRY,
+        media_mock: std::env::var_os("CHRONOS_MEDIA_MOCK").is_some(),
     }));
     install_handler(&runtime);
     runtime.borrow_mut().tick(true);
@@ -508,6 +536,48 @@ fn scene<'a>(settings: &'a Settings, data: &'a ClockData) -> DesktopScene<'a> {
     }
 }
 
+/// The media indicator's size, glyph and gap from the text, as multiples of
+/// the date size × scale: 32, 16 and 8 DIPs with the default 18-pt date. 32 DIPs
+/// is above the 24-DIP minimum target size of WCAG 2.2.
+const INDICATOR_SIDE: f32 = 1.8;
+const INDICATOR_GLYPH: f32 = 0.9;
+const INDICATOR_GAP: f32 = 0.45;
+
+/// The media indicator beside `line` (screen pixels): a square scaled with the
+/// date size, vertically centred on the line, to its right, or to its left if
+/// the right side would leave the monitor's work area. Drawn in the date's
+/// colour and opacity.
+fn media_indicator(
+    settings: &Settings,
+    line: PixelRect,
+    dpi: f32,
+    work: PixelRect,
+) -> MediaIndicator {
+    let unit = settings.typography.date_size * settings.layout.scale;
+    let px = dpi / 96.0;
+    let side = (unit * INDICATOR_SIDE * px).round() as i32;
+    let gap = (unit * INDICATOR_GAP * px).round() as i32;
+    let right = line.x + line.width + gap;
+    let x = if right + side <= work.x + work.width {
+        right
+    } else {
+        line.x - gap - side
+    };
+    let lowest = (work.y + work.height - side).max(work.y);
+    let y = (line.y + (line.height - side) / 2).clamp(work.y, lowest);
+    let a = &settings.appearance;
+    MediaIndicator {
+        bounds: PixelRect {
+            x,
+            y,
+            width: side,
+            height: side,
+        },
+        glyph_size: unit * INDICATOR_GLYPH,
+        rgba: rgba(a.date_color, a.date_opacity),
+    }
+}
+
 fn rgba(colour: Rgb, opacity: f32) -> [f32; 4] {
     [
         f32::from(colour.r) / 255.0,
@@ -716,6 +786,46 @@ mod tests {
             (place(&settings, &primary).x, place(&settings, &primary).y),
             (600, 450)
         );
+    }
+
+    const WORK: PixelRect = PixelRect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1032,
+    };
+
+    #[test]
+    fn media_indicator_sits_right_of_the_date_scaled_by_dpi() {
+        let settings = Settings::default(); // 18-pt date, scale 1
+        let date = PixelRect {
+            x: 1000,
+            y: 150,
+            width: 300,
+            height: 30,
+        };
+        let indicator = media_indicator(&settings, date, 144.0, WORK);
+        // 32 DIPs × 1.5, 12 DIPs gap × 1.5, vertically centred on the line.
+        assert_eq!(indicator.bounds.width, 49);
+        assert_eq!(indicator.bounds.height, 49);
+        assert_eq!(indicator.bounds.x, 1300 + 12);
+        assert_eq!(indicator.bounds.y, 150 + (30 - 49) / 2);
+        assert!((indicator.glyph_size - 16.2).abs() < 0.01);
+        assert_eq!(indicator.rgba[3], 0.75); // the date's opacity
+    }
+
+    #[test]
+    fn media_indicator_flips_left_at_the_screen_edge_and_stays_on_screen() {
+        let settings = Settings::default();
+        let date = PixelRect {
+            x: 1700,
+            y: 0,
+            width: 200,
+            height: 20,
+        };
+        let indicator = media_indicator(&settings, date, 96.0, WORK);
+        assert_eq!(indicator.bounds.x, 1700 - 8 - 32);
+        assert_eq!(indicator.bounds.y, 0); // clamped into the work area
     }
 
     #[test]

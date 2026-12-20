@@ -163,6 +163,7 @@ mod probe {
                             | "WorkerW"
                             | "ChronosProbe"
                             | "ChronosDesktopClock"
+                            | "ChronosMediaIndicator"
                     ) {
                         println!("        child {}", describe(child));
                     }

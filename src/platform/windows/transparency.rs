@@ -27,19 +27,21 @@ use ::windows::Win32::Graphics::DirectComposition::{
 };
 use ::windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWRITE_TEXT_METRICS, DWriteCreateFactory, IDWriteFactory,
-    IDWriteTextLayout,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS, DWriteCreateFactory, IDWriteFactory,
+    IDWriteFontCollection, IDWriteTextLayout,
 };
 use ::windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
 };
 use ::windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
-use ::windows::core::{HSTRING, Interface, Result};
+use ::windows::core::{BOOL, HSTRING, Interface, Result};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use chronos::settings::{HorizontalAlign, VerticalAlign};
 
 use super::super::{DesktopScene, TextStyle};
+use super::desktop_window::PixelRect;
 
 /// Space kept clear around the text, in DIPs (points).
 const MARGIN: f32 = 8.0;
@@ -50,19 +52,35 @@ const MIN_FIT_SIZE: f32 = 4.0;
 /// Grow back only when there's this much spare room, so proportional fonts
 /// don't make the size flicker from second to second.
 const GROW_HYSTERESIS: f32 = 1.05;
+/// "MusicNote" in Segoe Fluent Icons and Segoe MDL2 Assets.
+const MUSIC_NOTE: &str = "\u{EC4F}";
 
-/// Draws a `DesktopScene` into a window through DirectComposition.
+/// Draws a `DesktopScene` into a window through DirectComposition, and the
+/// media indicator into a second window with the same devices.
 pub struct Compositor {
     // Field order is drop order: composition objects before the devices.
     surface: Option<SizedSurface>,
     visual: IDCompositionVisual,
     _target: IDCompositionTarget,
+    indicator: Option<Layer>,
     composition: IDCompositionDevice,
     context: ID2D1DeviceContext,
     dwrite: IDWriteFactory,
     _d3d: ID3D11Device,
     /// Current shrink-to-fit factor (see `GROW_HYSTERESIS`).
     fit: f32,
+    /// Where the last line (the date, or the time if there's no date) was
+    /// drawn, in pixels from the window's top-left.
+    last_line: Option<PixelRect>,
+    /// Segoe Fluent Icons on Windows 11, Segoe MDL2 Assets on Windows 10.
+    icon_font: &'static str,
+}
+
+/// A second window's composition target and content.
+struct Layer {
+    surface: Option<SizedSurface>,
+    visual: IDCompositionVisual,
+    _target: IDCompositionTarget,
 }
 
 struct SizedSurface {
@@ -120,6 +138,7 @@ impl Compositor {
             context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let icon_font = icon_font(&dwrite);
 
             let composition: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
             let target = composition.CreateTargetForHwnd(hwnd, true)?;
@@ -130,11 +149,14 @@ impl Compositor {
                 surface: None,
                 visual,
                 _target: target,
+                indicator: None,
                 composition,
                 context,
                 dwrite,
                 _d3d: d3d,
                 fit: 1.0,
+                last_line: None,
+                icon_font,
             })
         }
     }
@@ -171,33 +193,179 @@ impl Compositor {
             natural
         };
 
-        self.ensure_surface(width, height)?;
+        // Where each line goes, in DIPs from the window's top-left.
+        let (_, block_h) = block_size(&lines, scene.date.as_ref());
+        let mut y = MARGIN + align(scene.valign_fraction(), area_h, block_h);
+        let mut origins = Vec::with_capacity(lines.len());
+        for (index, line) in lines.iter().enumerate() {
+            origins.push((
+                MARGIN + align(scene.halign_fraction(), area_w, line.width),
+                y,
+            ));
+            y += line.height;
+            if index == 0 {
+                y += gap(scene.date.as_ref(), self.fit);
+            }
+        }
+        self.last_line = lines
+            .last()
+            .zip(origins.last())
+            .map(|(line, &(x, y))| PixelRect {
+                x: (x * scale).round() as i32,
+                y: (y * scale).round() as i32,
+                width: (line.width * scale).round() as i32,
+                height: (line.height * scale).round() as i32,
+            });
+
+        ensure_surface(
+            &self.composition,
+            &self.visual,
+            &mut self.surface,
+            width,
+            height,
+        )?;
         let Some(surface) = &self.surface else {
             return Ok(());
         };
+        self.draw_into(&surface.surface, dpi, |context| {
+            for (line, &(x, y)) in lines.iter().zip(&origins) {
+                let [r, g, b, a] = line.rgba;
+                // SAFETY: called while the context is drawing.
+                unsafe {
+                    let brush =
+                        context.CreateSolidColorBrush(&D2D1_COLOR_F { r, g, b, a }, None)?;
+                    context.DrawTextLayout(
+                        Vector2 { X: x, Y: y },
+                        &line.layout,
+                        &brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    );
+                }
+            }
+            Ok(())
+        })
+    }
 
-        // SAFETY: BeginDraw/EndDraw are paired on every path (`?` after
-        // BeginDraw only happens inside `paint`, whose errors still reach
-        // EndDraw below). The bitmap wraps the surface only during the draw.
+    /// Where the last line (the date, or the time without a date) was drawn,
+    /// in pixels from the window's top-left; `None` before the first draw.
+    pub fn last_line(&self) -> Option<PixelRect> {
+        self.last_line
+    }
+
+    /// Binds a second composition target to `hwnd`, for the media indicator.
+    pub fn attach_indicator(&mut self, hwnd: HWND) -> Result<()> {
+        // SAFETY: COM calls on owned objects and our own window.
+        unsafe {
+            let target = self.composition.CreateTargetForHwnd(hwnd, true)?;
+            let visual = self.composition.CreateVisual()?;
+            target.SetRoot(&visual)?;
+            self.indicator = Some(Layer {
+                surface: None,
+                visual,
+                _target: target,
+            });
+        }
+        Ok(())
+    }
+
+    /// Releases the indicator's target (before its window is destroyed).
+    pub fn detach_indicator(&mut self) {
+        self.indicator = None;
+    }
+
+    /// Draws the media indicator: a music-note glyph of `glyph_size` DIPs,
+    /// centred in its `side`×`side` pixel window, in `rgba`.
+    pub fn draw_indicator(
+        &mut self,
+        side: u32,
+        dpi: f32,
+        glyph_size: f32,
+        rgba: [f32; 4],
+    ) -> Result<()> {
+        let side = side.max(1);
+        let layout = self.glyph_layout(side as f32 * 96.0 / dpi, glyph_size)?;
+        let Some(layer) = &mut self.indicator else {
+            return Ok(());
+        };
+        ensure_surface(
+            &self.composition,
+            &layer.visual,
+            &mut layer.surface,
+            side,
+            side,
+        )?;
+        let Some(Layer {
+            surface: Some(surface),
+            ..
+        }) = &self.indicator
+        else {
+            return Ok(());
+        };
+        let [r, g, b, a] = rgba;
+        self.draw_into(&surface.surface, dpi, |context| {
+            // SAFETY: called while the context is drawing.
+            unsafe {
+                let brush = context.CreateSolidColorBrush(&D2D1_COLOR_F { r, g, b, a }, None)?;
+                context.DrawTextLayout(
+                    Vector2 { X: 0.0, Y: 0.0 },
+                    &layout,
+                    &brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+            }
+            Ok(())
+        })
+    }
+
+    /// The music-note glyph, centred in a `side`×`side` DIP box.
+    fn glyph_layout(&self, side: f32, size: f32) -> Result<IDWriteTextLayout> {
+        // SAFETY: plain DirectWrite object creation.
+        unsafe {
+            let format = self.dwrite.CreateTextFormat(
+                &HSTRING::from(self.icon_font),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size.max(MIN_FIT_SIZE),
+                &HSTRING::from("en-us"),
+            )?;
+            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            let text: Vec<u16> = MUSIC_NOTE.encode_utf16().collect();
+            self.dwrite.CreateTextLayout(&text, &format, side, side)
+        }
+    }
+
+    /// Draws into `surface`, cleared to fully transparent, with the context
+    /// in DIPs at `dpi`, then commits. Every Begin/End pair is closed on every
+    /// path, including when `paint` fails.
+    fn draw_into(
+        &self,
+        surface: &IDCompositionSurface,
+        dpi: f32,
+        paint: impl FnOnce(&ID2D1DeviceContext) -> Result<()>,
+    ) -> Result<()> {
+        // SAFETY: the surface's BeginDraw/EndDraw are paired here, the
+        // context's inside `paint_into`; the bitmap wraps the surface only
+        // during the draw.
         unsafe {
             let mut offset = POINT::default();
-            let dxgi_surface: IDXGISurface = surface.surface.BeginDraw(None, &mut offset)?;
-            let painted = self.paint(&dxgi_surface, offset, dpi, (area_w, area_h), scene, &lines);
-            let ended = surface.surface.EndDraw();
+            let target: IDXGISurface = surface.BeginDraw(None, &mut offset)?;
+            let painted = self.paint_into(&target, offset, dpi, paint);
+            let ended = surface.EndDraw();
             painted?;
             ended?;
             self.composition.Commit()
         }
     }
 
-    unsafe fn paint(
+    unsafe fn paint_into(
         &self,
         target: &IDXGISurface,
         offset: POINT,
         dpi: f32,
-        area: (f32, f32),
-        scene: &DesktopScene<'_>,
-        lines: &[Line],
+        paint: impl FnOnce(&ID2D1DeviceContext) -> Result<()>,
     ) -> Result<()> {
         let scale = dpi / 96.0;
         // SAFETY: called between the surface's BeginDraw and EndDraw.
@@ -230,30 +398,10 @@ impl Compositor {
                 b: 0.0,
                 a: 0.0,
             }));
-
-            let (_, block_h) = block_size(lines, scene.date.as_ref());
-            let top = MARGIN + align(scene.valign_fraction(), area.1, block_h);
-            let mut y = top;
-            for (index, line) in lines.iter().enumerate() {
-                let x = MARGIN + align(scene.halign_fraction(), area.0, line.width);
-                let [r, g, b, a] = line.rgba;
-                let brush = self
-                    .context
-                    .CreateSolidColorBrush(&D2D1_COLOR_F { r, g, b, a }, None)?;
-                self.context.DrawTextLayout(
-                    Vector2 { X: x, Y: y },
-                    &line.layout,
-                    &brush,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                );
-                y += line.height;
-                if index == 0 {
-                    y += gap(scene.date.as_ref(), self.fit);
-                }
-            }
-
+            let painted = paint(&self.context);
             let ended = self.context.EndDraw(None, None);
             self.context.SetTarget(None);
+            painted?;
             ended
         }
     }
@@ -294,32 +442,59 @@ impl Compositor {
             })
         }
     }
+}
 
-    fn ensure_surface(&mut self, width: u32, height: u32) -> Result<()> {
-        if self
-            .surface
-            .as_ref()
-            .is_some_and(|s| s.width == width && s.height == height)
-        {
-            return Ok(());
-        }
-        // SAFETY: COM calls on owned objects.
-        unsafe {
-            let surface = self.composition.CreateSurface(
-                width,
-                height,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_ALPHA_MODE_PREMULTIPLIED,
-            )?;
-            self.visual.SetContent(&surface)?;
-            self.surface = Some(SizedSurface {
-                surface,
-                width,
-                height,
-            });
-        }
-        Ok(())
+/// Makes `slot` a `width`×`height` surface shown by `visual`, unless it
+/// already is.
+fn ensure_surface(
+    composition: &IDCompositionDevice,
+    visual: &IDCompositionVisual,
+    slot: &mut Option<SizedSurface>,
+    width: u32,
+    height: u32,
+) -> Result<()> {
+    if slot
+        .as_ref()
+        .is_some_and(|s| s.width == width && s.height == height)
+    {
+        return Ok(());
     }
+    // SAFETY: COM calls on owned objects.
+    unsafe {
+        let surface = composition.CreateSurface(
+            width,
+            height,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_ALPHA_MODE_PREMULTIPLIED,
+        )?;
+        visual.SetContent(&surface)?;
+        *slot = Some(SizedSurface {
+            surface,
+            width,
+            height,
+        });
+    }
+    Ok(())
+}
+
+/// The icon font that has the music-note glyph: Segoe Fluent Icons on
+/// Windows 11, Segoe MDL2 Assets on Windows 10.
+fn icon_font(dwrite: &IDWriteFactory) -> &'static str {
+    const FLUENT: &str = "Segoe Fluent Icons";
+    let mut collection: Option<IDWriteFontCollection> = None;
+    let (mut index, mut exists) = (0u32, BOOL(0));
+    // SAFETY: local out-parameters.
+    let found = unsafe {
+        dwrite
+            .GetSystemFontCollection(&mut collection, false)
+            .is_ok()
+            && collection.is_some_and(|c| {
+                c.FindFamilyName(&HSTRING::from(FLUENT), &mut index, &mut exists)
+                    .is_ok()
+                    && exists.as_bool()
+            })
+    };
+    if found { FLUENT } else { "Segoe MDL2 Assets" }
 }
 
 /// Width and height of the time/date block, including the gap between them.
