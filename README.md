@@ -98,6 +98,11 @@ plug it back in.
 
 ## 🎵 What's playing
 
+<div align="center">
+<img src="docs/images/media-panel.jpg" width="600" alt="Chronos with its media panel open under the date: album cover, title Angel by Massive Attack, Spotify, a progress bar at 3:05 of 6:18, previous, play and next buttons, and 1/2 player arrows">
+<br><sub>The panel open under the clock, showing Spotify.</sub>
+</div>
+
 When something plays, a small music note appears beside the date. Hover it and a panel
 opens under the clock with:
 
