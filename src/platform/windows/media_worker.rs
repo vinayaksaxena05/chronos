@@ -472,18 +472,24 @@ fn subscribe(manager: &Manager, messages: &Sender<Message>) -> Vec<Subscription>
                     Ok(())
                 }))
                 .ok()?;
-            let playback = session
-                .PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-                    let _ = b.send(Message::Changed);
-                    Ok(())
-                }))
-                .ok()?;
-            let timeline = session
-                .TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+            // A refused sign-up skips the session; undo the ones already made.
+            let Ok(playback) = session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+                let _ = b.send(Message::Changed);
+                Ok(())
+            })) else {
+                let _ = session.RemoveMediaPropertiesChanged(media);
+                return None;
+            };
+            let Ok(timeline) =
+                session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
                     let _ = c.send(Message::Changed);
                     Ok(())
                 }))
-                .ok()?;
+            else {
+                let _ = session.RemoveMediaPropertiesChanged(media);
+                let _ = session.RemovePlaybackInfoChanged(playback);
+                return None;
+            };
             Some(Subscription {
                 session,
                 media,

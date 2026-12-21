@@ -803,3 +803,76 @@ handler per refusal. It has never been seen; fix if it shows up.
 music wasn't asked.
 
 **Tests:** 147 pass (+1: the redraw band); clippy clean.
+
+## 21. Phase 10 results: release preparation
+
+**Ponytail audit** (media code, one user on one PC) found nothing that must be fixed:
+
+- **Fixed:** in `subscribe`, if Windows refused a session's second or third event
+  subscription, the first stayed registered and was redone on each rebuild. Now the ones
+  already made are removed before the session is skipped (found in Phase 9).
+- **Left as is:** the per-second partial redraw still runs the whole paint and lets the clip
+  discard all but the slider row. That's within budget (§20), so there's no reason to add a
+  bitmap cache.
+- **Withdrawn:** "cache 'no cover' too" is wrong. The cache keeps only successes on purpose,
+  because Spotify sends the cover after the title.
+
+**Error handling review:** there's no `unwrap`, `expect`, `panic!` or unchecked indexing in
+the media code outside tests. The worker denies those lints. The panel and window code
+logs drawing failures and carries on. If the media window can't be created, the clock runs
+without media. If the media service is missing (Windows 10 before 1809), the worker publishes
+"no sessions" and retries with backoff.
+
+**Config migration:** none needed. The three new keys default when missing. A v1.0.2 file
+loads, and a bad value resets only its own key (test from Phase 8).
+
+**New on-screen tests** (release build, Windows 11 build 26300):
+
+| Test | Result |
+|---|---|
+| Media Player (instead of VLC, which isn't installed), playing a silent 2-min WAV | ✅ Shown as "Media Player"; position counted; it took over from paused Spotify; switcher "2/2" |
+| No cover | ✅ The music-note placeholder in the outlined tile |
+| No artist | ✅ The app name shown in its place |
+| Buttons the player forbids | ✅ Previous and next greyed (Media Player allows neither here) |
+| Explorer restart (killed and restarted) | ✅ Same Chronos process; clock and open panel back by themselves, progress still counting |
+| Clicking pause on Media Player | ⚪ Not run: Media Player's frame stays in front while minimized, so the test tool couldn't click the desktop. Same code path as Spotify and Edge (Phase 6) |
+
+### Acceptance checklist (§17 of the spec)
+
+| Item | Status | Where |
+|---|---|---|
+| Small indicator beside the clock | ✅ | §11 |
+| Inherits the Chronos theme | ✅ The note in the date's colour. The panel follows the clock's background colour (6b) | §11, §17 |
+| No permanent dock | ✅ Hover by default. "Always open" is opt-in (user request) | §18 |
+| Hover expands downward | ✅ (upward when there's no room) | §12 |
+| Collapses smoothly after leaving | ✅ DirectComposition fade and clip | §12 |
+| Clock position unchanged | ✅ | §11 |
+| Spotify | ✅ | §14 |
+| Browser sessions | ✅ Edge | §16 |
+| VLC | ⚪ Not installed. Media Player tested instead | §21 |
+| Metadata | ✅ incl. non-ASCII, missing artist | §14, §21 |
+| Artwork when available | ✅ | §15 |
+| Controls when supported | ✅ | §16, §17 |
+| Switching sessions | ✅ | §18 |
+| Desktop transparency preserved | ✅ | §11 |
+| Desktop icons interactive | ✅ | §3, §12 |
+| Desktop context menu interactive | ✅ | §3 |
+| Selective hit testing | ✅ | §3, §12 |
+| App windows cover Chronos | ✅ It's part of the desktop (every on-screen test minimized windows to see it) | — |
+| Multi-monitor positioning | ⚪ One monitor here. Unit tests cover edge flipping and the monitor's work area | `desktop.rs` tests |
+| Explorer restart | ✅ | §21 |
+| Missing artwork / metadata | ✅ | §21 |
+| Unsupported sessions don't crash | ✅ Failed reads are skipped, never fatal | §14 |
+| Worker shuts down cleanly | ✅ | §14 |
+| Media failure doesn't affect the clock | ✅ Run B (media off) and the backoff path | §20 |
+| No blocking media calls on the GUI thread | ✅ All on the worker | §14 |
+| No continuous polling | ✅ Events. The UI ticks once a second only while the panel is open | §14 |
+| Artwork and icons cached | ✅ One cover per app; icons are font glyphs | §15 |
+| Memory bounded | ✅ 60-minute soak levelled off | §20 |
+| No network requests | ✅ Only Windows' local media API | — |
+| No clock responsiveness regression | ✅ | §20 |
+
+**Not tested:** Windows 10 (no machine), VLC, more than one monitor, a real drag of the
+slider dot (clicks only), and two sessions from the same app.
+
+**Tests:** 147 pass; clippy clean.

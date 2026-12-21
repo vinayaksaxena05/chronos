@@ -15,7 +15,7 @@ no background, never in your way.
 &nbsp;
 [![MIT license](https://img.shields.io/badge/License-MIT-555?style=for-the-badge)](LICENSE)
 
-[What it does](#-what-it-does) · [Styles](#-make-it-yours) · [Anywhere](#-put-it-anywhere) · [Settings](#-settings-at-a-glance) · [Install](#-get-started-in-a-minute) · [FAQ](#-questions) · [Built with](#-built-with)
+[What it does](#-what-it-does) · [Styles](#-make-it-yours) · [Anywhere](#-put-it-anywhere) · [Music](#-whats-playing) · [Settings](#-settings-at-a-glance) · [Install](#-get-started-in-a-minute) · [FAQ](#-questions) · [Built with](#-built-with)
 
 <br>
 
@@ -36,7 +36,8 @@ Chronos puts a clock **on** your desktop, not in a window on top of it.
 | 🖱 **Never in the way** | Clicks go straight through to your icons and desktop. Chronos itself has no window to close by accident. |
 | 🎨 **Yours to style** | Any installed font, size, weight and colour, with separate opacity for the time and the date. |
 | 📍 **Anywhere you like** | Nine dock positions on any monitor, or drag it to any spot. |
-| 🪶 **Featherweight** | About 10 MB of memory and practically no CPU: it wakes once a second (or once a minute without seconds). |
+| 🎵 **What's playing** | A small note beside the date shows your music or video. Hover it for the cover, progress and controls. |
+| 🪶 **Featherweight** | About 12 MB of memory and practically no CPU: it wakes once a second (or once a minute without seconds). |
 
 ---
 
@@ -95,6 +96,26 @@ plug it back in.
 
 ---
 
+## 🎵 What's playing
+
+When something plays, a small music note appears beside the date. Hover it and a panel
+opens under the clock with:
+
+- the cover, title, artist and the app it's playing in;
+- a progress bar you can click or drag to jump to any point;
+- previous, play/pause and next buttons;
+- with two or more players open, arrows (or the scroll wheel) to switch between them.
+
+It works with any player that shows up in Windows' own media controls (the ones in the
+volume flyout): Spotify, Media Player, and browsers such as Edge and Chrome. Chronos reads
+only what the player tells Windows: it never goes online and needs no account.
+
+In Settings → Desktop → Media you can keep the panel always open instead of on hover,
+set its opacity, or turn the feature off. The panel uses the clock's **Background colour**
+from the Appearance tab.
+
+---
+
 ## ⚙ Settings at a glance
 
 Click the Chronos icon in the taskbar's notification area (it may be under **^**) to open
@@ -107,7 +128,7 @@ Settings. Closing Settings never closes the clock.
   </tr>
   <tr>
     <td align="center"><img src="docs/images/settings-appearance.jpg" width="400" alt="Settings, Appearance tab: colour and opacity for time and date"><br><sub><b>Appearance</b> · colours and opacity</sub></td>
-    <td align="center"><img src="docs/images/settings-desktop.jpg" width="400" alt="Settings, Desktop tab: monitor, nine dock positions, margins, snapping and Move clock"><br><sub><b>Desktop</b> · monitor, position, margins</sub></td>
+    <td align="center"><img src="docs/images/settings-desktop.jpg" width="400" alt="Settings, Desktop tab: monitor, nine dock positions, margins, snapping and Move clock"><br><sub><b>Desktop</b> · monitor, position, margins, media</sub></td>
   </tr>
 </table>
 
@@ -152,7 +173,7 @@ Want it every time you sign in? Turn on **Start with Windows** in Settings → B
 <summary><b>Will it slow down my PC or drain my battery?</b></summary>
 
 <br>No. Chronos sleeps between ticks and wakes once a second, or once a minute if seconds
-are hidden. It uses about 10 MB of memory and draws its digits on the CPU, so it doesn't keep
+are hidden. It uses about 12 MB of memory (about 10 MB with the music panel off) and draws on the CPU, so it doesn't keep
 the graphics card busy.
 </details>
 
@@ -176,6 +197,22 @@ The same option is in the tray icon's right-click menu.
 
 <br>The clock comes back on its own as soon as the desktop does, and shows the right time
 the moment your PC wakes up.
+</details>
+
+<details>
+<summary><b>Why doesn't my music show up, or why are some buttons greyed out?</b></summary>
+
+<br>Chronos only sees players that report to Windows' media controls, and only what they
+share:
+
+- **Browsers** report as the browser, not as the site or tab. With several tabs playing,
+  the browser decides which one Windows sees.
+- **Covers** come from the player. Without one, Chronos shows a music note.
+- **Buttons and the progress bar** are greyed out when the player doesn't allow that action,
+  for example skipping in Media Player.
+- **Windows 10 before version 1809** has no media controls, so the panel never appears. The
+  clock itself is unaffected.
+- The panel appears **only on the desktop**, not in the floating window mode.
 </details>
 
 <details>

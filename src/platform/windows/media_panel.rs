@@ -588,8 +588,14 @@ mod tests {
         assert!(top > PAD + ART, "overlaps the artwork");
         assert!(top > SWITCH_Y + 16.0, "overlaps the app row and switcher");
         assert!(bottom < CONTROLS_Y, "overlaps the buttons");
-        assert!(top <= SLIDER_Y - DOT && bottom >= SLIDER_Y + DOT, "cuts the dot");
-        assert!(top <= SLIDER_Y - 8.0 && bottom >= SLIDER_Y + 8.0, "cuts the times");
+        assert!(
+            top <= SLIDER_Y - DOT && bottom >= SLIDER_Y + DOT,
+            "cuts the dot"
+        );
+        assert!(
+            top <= SLIDER_Y - 8.0 && bottom >= SLIDER_Y + 8.0,
+            "cuts the times"
+        );
         assert_eq!(progress_band(2.0), (top * 2.0, bottom * 2.0));
     }
 
